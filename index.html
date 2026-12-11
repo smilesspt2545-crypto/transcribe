@@ -96,6 +96,8 @@ audio{width:100%;margin-top:12px}
     <div class="note" id="quiet" hidden>เสียงค่อนข้างเบา — ลองพูดดังขึ้นหรือขยับเข้าใกล้ไมค์</div>
     <div class="note err" id="liveErr" hidden></div>
     <div class="fileRow"><button id="reset">ล้างการอัดเสียง</button><button id="refine" class="primary" hidden>ถอดช่วงล่าสุดซ้ำด้วย Whisper ให้แม่นขึ้น</button></div>
+    <label class="chk" id="hiBox" hidden><input type="checkbox" id="hiAcc"> <span><strong>แม่นยำสูง:</strong> ให้ Whisper ถอดทีละประโยคทันทีที่หยุดพูด <span id="hiNote"></span></span></label>
+    <div class="note" id="hiSt" hidden></div>
     <label class="chk" id="keepBox" hidden><input type="checkbox" id="keepAudio"> อัดเสียงเก็บไว้ด้วย เพื่อถอดซ้ำให้แม่นขึ้นหลังพูดจบ</label>
   </div>
   <div id="kb" class="kb" hidden>
@@ -207,32 +209,45 @@ select{max-width:100%}
 
 <script type="text/plain" id="workerSrc">
 import { pipeline, TextStreamer } from "https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.5.1";
-let asr = null, cur = "";
-self.onmessage = async (e) => {
-  const { model, audio, language, webgpu, f16 } = e.data;
+let asr = null, cur = "", chain = Promise.resolve();
+async function load(d) {
+  const key = d.model + d.webgpu + d.f16;
+  if (asr && cur === key) return;
+  if (asr && asr.dispose) await asr.dispose();
+  asr = null;
+  asr = await pipeline("automatic-speech-recognition", d.model, {
+    device: d.webgpu ? "webgpu" : "wasm",
+    dtype: d.webgpu ? { encoder_model: d.f16 ? "fp16" : "fp32", decoder_model_merged: d.f16 ? "q4f16" : "q4" } : "q8",
+    progress_callback: (p) => self.postMessage({ kind: d.kind, type: "load", p })
+  });
+  cur = key;
+}
+async function job(d) {
   try {
-    if (!asr || cur !== model + webgpu + f16) {
-      if (asr && asr.dispose) await asr.dispose();
-      asr = await pipeline("automatic-speech-recognition", model, {
-        device: webgpu ? "webgpu" : "wasm",
-        dtype: webgpu ? { encoder_model: f16 ? "fp16" : "fp32", decoder_model_merged: f16 ? "q4f16" : "q4" } : "q8",
-        progress_callback: (p) => self.postMessage({ type: "load", p })
-      });
-      cur = model + webgpu + f16;
+    await load(d);
+    if (d.op === "load") { self.postMessage({ kind: d.kind, type: "loaded" }); return; }
+    if (d.op === "utt") {
+      const opts = { task: "transcribe" };
+      if (d.language) opts.language = d.language;
+      const out = await asr(d.audio, opts);
+      self.postMessage({ kind: d.kind, type: "utt", id: d.id, text: String(out.text || "") });
+      return;
     }
-    self.postMessage({ type: "ready" });
+    self.postMessage({ kind: d.kind, type: "ready" });
     const streamer = new TextStreamer(asr.tokenizer, {
       skip_prompt: true, skip_special_tokens: true,
-      callback_function: (t) => self.postMessage({ type: "tok", t })
+      callback_function: (t) => self.postMessage({ kind: d.kind, type: "tok", t })
     });
     const opts = { task: "transcribe", chunk_length_s: 30, stride_length_s: 5, return_timestamps: true, streamer };
-    if (language) opts.language = language;
-    const out = await asr(audio, opts);
-    self.postMessage({ type: "done", out });
+    if (d.language) opts.language = d.language;
+    const out = await asr(d.audio, opts);
+    self.postMessage({ kind: d.kind, type: "done", out });
   } catch (err) {
-    self.postMessage({ type: "error", msg: String((err && err.message) || err) });
+    self.postMessage({ kind: d.kind, type: "error", id: d.id, msg: String((err && err.message) || err) });
   }
-};
+}
+// one job at a time: the model cannot run two inferences at once
+self.onmessage = (e) => { chain = chain.then(() => job(e.data)); };
 </script>
 
 <script>
@@ -473,11 +488,12 @@ const canKeep = !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia
 let actx = null, meterRaf = 0, quietSince = 0;
 async function startKeep() {
   if (!canKeep || inClaude || mstream) return;
-  const want = $("keepAudio").checked;
-  if (phone && !want) return;                 // phones: opening a 2nd mic stream can starve the recogniser
+  const want = $("keepAudio").checked, hi = hiWanted();
+  if (phone && !want && !hi) return;          // phones: opening a 2nd mic stream can starve the recogniser
   try {
     mstream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 } });
     startMeter(mstream);
+    if (hi) startCapture(mstream);
     if (!want) return;
     chunks = []; mrec = new MediaRecorder(mstream);
     mrec.ondataavailable = (e) => { if (e.data && e.data.size) chunks.push(e.data); };
@@ -491,6 +507,7 @@ async function startKeep() {
   } catch (e) { mrec = null; endStream(); }
 }
 function endStream() {
+  stopCapture();
   if (mstream) { mstream.getTracks().forEach(t => t.stop()); mstream = null; }
   cancelAnimationFrame(meterRaf); if (actx) { actx.close().catch(() => {}); actx = null; }
   $("lvlBox").hidden = true; $("quiet").hidden = true;
@@ -499,6 +516,111 @@ function stopKeep(drop) {
   if (mrec && mrec.state !== "inactive") { dropRec = !!drop; mrec.stop(); }
   else { endStream(); if (drop) { recBlob = null; $("refine").hidden = true; } }
 }
+/* ===== high accuracy: voice-activity detection + Whisper per utterance =====
+   Google's recogniser still gives the instant grey preview; each finished utterance
+   is re-heard by Whisper and committed. If Whisper cannot load, Google's text is kept. */
+const HI = { gpu: false, f16: false, model: "", ready: false, failed: false, loading: false, q: 0, next: 1, pend: {} };
+let gPend = "", lastInter = "", cap = null;
+const hiWanted = () => !$("hiBox").hidden && $("hiAcc").checked && !HI.failed;
+const hiActive = () => !!cap && !HI.failed && HI.ready;   // until Whisper is loaded, Google's text is committed
+function hiStatus(t) { $("hiSt").hidden = !t; $("hiSt").textContent = t || ""; }
+function hiPreview() { setPartial((gPend + " " + lastInter).trim()); }
+function hiLoad() {
+  if (HI.ready || HI.loading) return;
+  HI.loading = true; hiStatus("กำลังเตรียม Whisper…");
+  getWorker().postMessage({ kind: "live", op: "load", model: HI.model, webgpu: HI.gpu, f16: HI.f16 });
+}
+const hiFiles = {};
+function hiMsg(m) {
+  if (m.type === "load" && m.p && m.p.status === "progress") {
+    hiFiles[m.p.file] = { l: m.p.loaded || 0, t: m.p.total || 0 };
+    let l = 0, t = 0; for (const k in hiFiles) { l += hiFiles[k].l; t += hiFiles[k].t; }
+    hiStatus("โหลดโมเดล Whisper " + (l / 1048576).toFixed(0) + " / " + (t / 1048576).toFixed(0) + " MB (ครั้งแรกเท่านั้น) — ระหว่างนี้ใช้ข้อความจาก Google ไปก่อน");
+  } else if (m.type === "loaded") {
+    HI.ready = true; HI.loading = false; hiStatus(live ? "Whisper พร้อมแล้ว — ประโยคถัดไปจะถอดด้วย Whisper" : "");
+  } else if (m.type === "utt") {
+    HI.q = Math.max(0, HI.q - 1);
+    const u = HI.pend[m.id]; delete HI.pend[m.id];
+    const t = cleanW(m.text, u);
+    if (t) { segs.push({ t: u ? u.t0 : null, e: u ? u.t1 : null, text: applyFix(t) }); appendSeg(); gPend = ""; }
+    // Whisper heard nothing usable but Google did: keep Google's words
+    else if (!Object.keys(HI.pend).length && gPend.trim()) { segs.push({ t: u ? u.t0 : null, e: null, text: gPend.trim() }); appendSeg(); gPend = ""; }
+    hiPreview();
+    hiStatus(HI.q ? "Whisper กำลังถอด… เหลือ " + HI.q + " ประโยค" : "");
+  } else if (m.type === "error") {
+    // model could not load / run here: fall back to Google's text for good
+    HI.failed = true; HI.loading = false; HI.q = 0; HI.pend = {};
+    if (gPend.trim()) { segs.push({ t: null, e: null, text: gPend.trim() }); appendSeg(); gPend = ""; }
+    hiPreview(); stopCapture();
+    hiStatus("ใช้ Whisper ในหน้านี้ไม่ได้ จึงใช้ข้อความจาก Google แทน");
+  }
+}
+const HALLU = /^(ขอบคุณ(ที่รับชม|มาก)?(ครับ|ค่ะ|คะ)?|ซับ(ไตเติ้ล|ไทย).*|คำบรรยาย.*|subtitles?( by)?.*|thank you( for watching)?|you|bye)$/i;
+function cleanW(text, u) {
+  let t = String(text || "").replace(/\s+/g, " ").trim();
+  if (!t) return "";
+  const bare = t.replace(/[\s.,!?…"'()\[\]-]/g, "");
+  if (!bare || HALLU.test(bare) || HALLU.test(t.replace(/[.!?…]+$/, ""))) return "";
+  if (/(.{2,}?)\1{4,}/.test(bare)) return "";            // looping output
+  if (u && u.peak < 0.02 && bare.length > 40) return "";    // long text from near-silence
+  return t;
+}
+function sendUtt(samples, rate, t0, t1, peak) {
+  if (!HI.ready || HI.failed) return;
+  let a = samples;
+  if (rate !== 16000) {                                      // resample (Safari ignores sampleRate)
+    const n = Math.round(a.length * 16000 / rate), o = new Float32Array(n), r = a.length / n;
+    for (let i = 0; i < n; i++) { const x = i * r, j = x | 0, f = x - j; o[i] = a[j] * (1 - f) + (a[j + 1] || 0) * f; }
+    a = o;
+  }
+  const id = HI.next++; HI.pend[id] = { t0, t1, peak }; HI.q++;
+  if (HI.ready) hiStatus("Whisper กำลังถอด… เหลือ " + HI.q + " ประโยค");
+  const lang = $("lang").value;
+  getWorker().postMessage({ kind: "live", op: "utt", id, audio: a, language: lang === "auto" ? null : lang, model: HI.model, webgpu: HI.gpu, f16: HI.f16 }, [a.buffer]);
+}
+function startCapture(stream) {
+  if (cap) return;
+  try {
+    const ctx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 16000 });
+    const src = ctx.createMediaStreamSource(stream), proc = ctx.createScriptProcessor(1024, 1, 1);
+    const rate = ctx.sampleRate, fdur = 1024 / rate;
+    const st = { pre: [], utt: null, below: 0, above: 0, noise: 0.006, peak: 0 };
+    const PRE = Math.ceil(0.35 / fdur), HANG = Math.ceil(0.65 / fdur), MAXF = Math.ceil(18 / fdur), MINF = Math.ceil(0.45 / fdur);
+    const finish = () => {
+      const u = st.utt; st.utt = null; st.below = 0;
+      if (!u || u.frames.length - HANG < MINF) return;
+      const len = u.frames.reduce((n, f) => n + f.length, 0), all = new Float32Array(len);
+      let o = 0; for (const f of u.frames) { all.set(f, o); o += f.length; }
+      sendUtt(all, rate, u.t0, elapsed(), st.peak);
+    };
+    proc.onaudioprocess = (e) => {
+      if (!live) return;
+      const x = new Float32Array(e.inputBuffer.getChannelData(0));
+      let sum = 0; for (let i = 0; i < x.length; i++) sum += x[i] * x[i];
+      const rms = Math.sqrt(sum / x.length), thr = Math.max(0.007, st.noise * 2.8);
+      if (!st.utt) {
+        st.noise = st.noise * 0.97 + Math.min(rms, 0.05) * 0.03;   // follow the room's background level
+        st.pre.push(x); if (st.pre.length > PRE) st.pre.shift();
+        st.above = rms > thr ? st.above + 1 : 0;
+        if (st.above >= 2) { st.utt = { frames: st.pre.slice(), t0: Math.max(0, elapsed() - PRE * fdur) }; st.pre = []; st.peak = rms; st.below = 0; }
+      } else {
+        st.utt.frames.push(x); st.peak = Math.max(st.peak, rms);
+        st.below = rms < thr * 0.8 ? st.below + 1 : 0;
+        if (st.below >= HANG || st.utt.frames.length >= MAXF) finish();
+      }
+    };
+    src.connect(proc); proc.connect(ctx.destination);
+    cap = { ctx, proc, src, finish };
+    hiLoad();
+  } catch (e) { cap = null; }
+}
+function stopCapture() {
+  if (!cap) return;
+  try { cap.finish(); } catch (e) {}
+  try { cap.proc.disconnect(); cap.src.disconnect(); cap.ctx.close(); } catch (e) {}
+  cap = null;
+}
+
 /* input level meter: shows the mic is hearing you, warns when the voice is too quiet */
 function startMeter(stream) {
   try {
@@ -534,6 +656,7 @@ $("refine").addEventListener("click", async () => {
 
 function addFinal(text) {
   if (discard) return;
+  if (hiActive() && !dict) { gPend = (gPend + " " + applyFix(text)).trim(); lastInter = ""; hiPreview(); return; }
   text = applyFix(text.replace(/^\s+/, segs.length ? " " : "")).trim(); if (!text) return;
   segs.push({ t: Math.max(0, elapsed() - 2), e: null, text }); setPartial(""); appendSeg();
 }
@@ -541,14 +664,18 @@ function liveErr(m) { $("liveErr").hidden = !m; $("liveErr").textContent = m || 
 const langCode = () => { const v = $("lang").value; return v === "auto" ? "th" : v; };
 
 let lastEv = 0, dog = null;
-function flushPartial() { const p = (partial || "").trim(); if (p && !discard) addFinal(p); else setPartial(""); }
+function flushPartial() {
+  if (hiActive()) { if (lastInter.trim()) { gPend += " " + lastInter.trim(); lastInter = ""; hiPreview(); } return; }
+  const p = (partial || "").trim(); if (p && !discard) addFinal(p); else setPartial("");
+}
 function startNative() {
   rec = new SR(); rec.lang = langCode() === "th" ? "th-TH" : "en-US"; rec.continuous = true; rec.interimResults = true;
   rec.onresult = (ev) => {
     lastEv = Date.now();
     let inter = "";
     for (let i = ev.resultIndex; i < ev.results.length; i++) { const r = ev.results[i]; if (r.isFinal) addFinal(r[0].transcript); else inter += r[0].transcript; }
-    setPartial(inter);
+    lastInter = inter;
+    if (hiActive()) hiPreview(); else setPartial(inter);
   };
   rec.onerror = (ev) => { if (ev.error === "not-allowed" || ev.error === "service-not-allowed") { live = false; setLive(false); if (inClaude) { showKb("ไมค์ของเบราว์เซอร์ใช้ในหน้านี้ไม่ได้"); } else denied(); } };
   // Chrome sometimes ends a session without finalising the words in progress: keep them
@@ -600,6 +727,7 @@ $("reset").addEventListener("click", () => {
     if (dict) dict.stop().finally(done); else if (rec) { rec.stop(); setTimeout(done, 800); }
   }
   setLive(false); base = 0; maxed = false; $("cont").hidden = true; $("clock").textContent = "00:00"; $("limit").textContent = "บันทึกได้สูงสุด 3 ชั่วโมง";
+  gPend = ""; lastInter = ""; HI.pend = {}; HI.q = 0; hiStatus("");
   segs = []; partial = ""; save(); render(); liveErr(""); stopKeep(true); sess = null;
   toast("ล้างการอัดเสียงแล้ว");
 });
@@ -686,7 +814,15 @@ function wake(on) {
 }
 
 /* ---------- file (Whisper) ---------- */
-let worker = null, audio = null, fileName = "", busy = false;
+let worker = null, audio = null, fileName = "", busy = false, fileHandler = null;
+function getWorker() {
+  if (!worker) {
+    const url = URL.createObjectURL(new Blob([$("workerSrc").textContent], { type: "text/javascript" }));
+    worker = new Worker(url, { type: "module" });
+    worker.onmessage = (e) => { const m = e.data; if (m.kind === "live") hiMsg(m); else if (fileHandler) fileHandler(m); };
+  }
+  return worker;
+}
 const fileNote = (m, err) => { $("fileNote").hidden = !m; $("fileNote").textContent = m || ""; $("fileNote").classList.toggle("err", !!err); };
 async function pick(f) {
   if (!f) return;
@@ -721,7 +857,17 @@ setTimeout(() => {
   let v = null; try { v = localStorage.getItem("stt-keep"); } catch (e) {}
   $("keepAudio").checked = v == null ? !phone : v === "1";
   $("keepBox").hidden = false;
+  (async () => {
+    try { const ad = navigator.gpu && await navigator.gpu.requestAdapter(); HI.gpu = !!ad; HI.f16 = !!(ad && ad.features && ad.features.has("shader-f16")); } catch (e) {}
+    HI.model = HI.gpu ? "onnx-community/whisper-large-v3-turbo" : "onnx-community/whisper-small";
+    if (!HI.gpu && phone) return;                     // too slow on a phone without GPU
+    $("hiNote").textContent = HI.gpu ? "(ใช้การ์ดจอ แนะนำ)" : "(เครื่องนี้ไม่มี WebGPU จะช้า ข้อความอาจขึ้นช้าหลายวินาที)";
+    let v = null; try { v = localStorage.getItem("stt-hi"); } catch (e) {}
+    $("hiAcc").checked = v == null ? HI.gpu : v === "1";
+    $("hiBox").hidden = false;
+  })();
 }, 900);
+$("hiAcc").addEventListener("change", () => { try { localStorage.setItem("stt-hi", $("hiAcc").checked ? "1" : "0"); } catch (e) {} if ($("hiAcc").checked && !live) hiLoad(); });
 $("keepAudio").addEventListener("change", () => { try { localStorage.setItem("stt-keep", $("keepAudio").checked ? "1" : "0"); } catch (e) {} });
 document.addEventListener("visibilitychange", () => { if (document.hidden) save(); });
 const drop = $("drop");
@@ -739,14 +885,10 @@ $("run").addEventListener("click", async () => {
   try { const ad = navigator.gpu && await navigator.gpu.requestAdapter(); webgpu = !!ad; f16 = !!(ad && ad.features && ad.features.has("shader-f16")); } catch (e) {}
   const model = $("model").value;
   if (model.includes("large") && !webgpu) fileNote("เครื่องนี้ไม่มี WebGPU — large-v3-turbo จะช้ามาก แนะนำ small");
-  if (!worker) {
-    const url = URL.createObjectURL(new Blob([$("workerSrc").textContent], { type: "text/javascript" }));
-    worker = new Worker(url, { type: "module" });
-  }
+  getWorker();
   const startAt = Date.now(); let streamed = "";
   $("fileSt").textContent = "กำลังโหลดโมเดล (ครั้งแรกเท่านั้น จากนั้นเก็บแคชไว้)…"; prog(0);
-  worker.onmessage = (e) => {
-    const m = e.data;
+  fileHandler = (m) => {
     if (m.type === "load" && m.p.status === "progress") {
       files[m.p.file] = { l: m.p.loaded || 0, t: m.p.total || 0 };
       let l = 0, t = 0; for (const k in files) { l += files[k].l; t += files[k].t; }
@@ -778,7 +920,7 @@ $("run").addEventListener("click", async () => {
   };
   const lang = $("lang").value;
   const copy = audio.slice();
-  worker.postMessage({ model, audio: copy, language: lang === "auto" ? null : lang, webgpu, f16 }, [copy.buffer]);
+  worker.postMessage({ kind: "file", op: "file", model, audio: copy, language: lang === "auto" ? null : lang, webgpu, f16 }, [copy.buffer]);
 });
 }
 </script>
