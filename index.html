@@ -192,16 +192,16 @@ select{max-width:100%}
 import { pipeline, TextStreamer } from "https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.5.1";
 let asr = null, cur = "";
 self.onmessage = async (e) => {
-  const { model, audio, language, webgpu } = e.data;
+  const { model, audio, language, webgpu, f16 } = e.data;
   try {
-    if (!asr || cur !== model) {
+    if (!asr || cur !== model + webgpu + f16) {
       if (asr && asr.dispose) await asr.dispose();
       asr = await pipeline("automatic-speech-recognition", model, {
         device: webgpu ? "webgpu" : "wasm",
-        dtype: webgpu ? { encoder_model: "fp32", decoder_model_merged: "q4" } : "q8",
+        dtype: webgpu ? { encoder_model: f16 ? "fp16" : "fp32", decoder_model_merged: f16 ? "q4f16" : "q4" } : "q8",
         progress_callback: (p) => self.postMessage({ type: "load", p })
       });
-      cur = model;
+      cur = model + webgpu + f16;
     }
     self.postMessage({ type: "ready" });
     const streamer = new TextStreamer(asr.tokenizer, {
@@ -231,33 +231,47 @@ let dict = null, dl = null, inClaude = false;
 const fmt = (s) => { if (s == null || isNaN(s)) return ""; s = Math.max(0, s); const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60), x = Math.floor(s % 60), mm = String(m).padStart(2, "0") + ":" + String(x).padStart(2, "0"); return h ? h + ":" + mm : mm; };
 const srtT = (s) => { s = Math.max(0, s || 0); const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60), x = Math.floor(s % 60), ms = Math.round((s % 1) * 1000); return [h, m, x].map(v => String(v).padStart(2, "0")).join(":") + "," + String(ms).padStart(3, "0"); };
 
-function render() {
-  const sh = $("sheet");
-  sh.textContent = "";
-  if (!segs.length && !partial) { const d = document.createElement("div"); d.className = "empty"; d.textContent = "ข้อความที่ถอดได้จะแสดงที่นี่"; sh.append(d); }
-  segs.forEach((s, i) => {
-    const row = document.createElement("div"); row.className = "seg";
-    const ts = document.createElement("button"); ts.className = "ts"; ts.textContent = fmt(s.t); ts.title = "เล่นจากจุดนี้";
-    ts.addEventListener("click", () => { const p = $("player"); if (!p.hidden && s.t != null) { p.currentTime = s.t; p.play().catch(() => {}); } });
-    const tx = document.createElement("div"); tx.className = "tx"; tx.contentEditable = "true"; tx.textContent = s.text;
-    tx.addEventListener("input", () => { segs[i].text = tx.textContent; save(); count(); });
-    row.append(ts, tx); sh.append(row);
-  });
-  if (partial) {
-    const row = document.createElement("div"); row.className = "seg";
-    const ts = document.createElement("span"); ts.className = "ts"; ts.textContent = "…";
-    const tx = document.createElement("div"); tx.className = "tx partial"; tx.textContent = partial;
-    row.append(ts, tx); sh.append(row);
-  }
-  count();
+let partRow = null, schedT = null;
+function mkRow(s, i) {
+  const row = document.createElement("div"); row.className = "seg";
+  const ts = document.createElement("button"); ts.className = "ts"; ts.textContent = fmt(s.t); ts.title = "เล่นจากจุดนี้";
+  ts.addEventListener("click", () => { const p = $("player"); if (!p.hidden && s.t != null) { p.currentTime = s.t; p.play().catch(() => {}); } });
+  const tx = document.createElement("div"); tx.className = "tx"; tx.contentEditable = "true"; tx.textContent = s.text;
+  tx.addEventListener("input", () => { if (segs[i]) segs[i].text = tx.textContent; schedule(); });
+  row.append(ts, tx); return row;
 }
+// save + word count are the slow parts on long transcripts: batch them
+function schedule() { clearTimeout(schedT); schedT = setTimeout(() => { save(); count(); }, 400); }
+function render() {
+  const sh = $("sheet"), frag = document.createDocumentFragment();
+  partRow = null; sh.textContent = "";
+  if (!segs.length && !partial) { const d = document.createElement("div"); d.className = "empty"; d.textContent = "ข้อความที่ถอดได้จะแสดงที่นี่"; frag.append(d); }
+  segs.forEach((s, i) => frag.append(mkRow(s, i)));
+  sh.append(frag);
+  if (partial) setPartial(partial);
+  clearTimeout(schedT); count();
+}
+function appendSeg() {
+  const sh = $("sheet"), em = sh.querySelector(".empty"); if (em) em.remove();
+  const row = mkRow(segs[segs.length - 1], segs.length - 1);
+  sh.insertBefore(row, partRow); schedule();
+  row.scrollIntoView({ block: "nearest" });
+}
+let scrollT = 0;
 function setPartial(t) {
   if (discard && mode === "live") t = "";
   partial = t;
-  const last = $("sheet").querySelector(".partial");
-  if (last && t) { last.textContent = t; return; }
-  render();
-  if (t) $("sheet").lastElementChild.scrollIntoView({ block: "nearest" });
+  const sh = $("sheet");
+  if (!t) { if (partRow) { partRow.remove(); partRow = null; } return; }
+  if (!partRow) {
+    const em = sh.querySelector(".empty"); if (em) em.remove();
+    partRow = document.createElement("div"); partRow.className = "seg";
+    const ts = document.createElement("span"); ts.className = "ts"; ts.textContent = "…";
+    const tx = document.createElement("div"); tx.className = "tx partial";
+    partRow.append(ts, tx); sh.append(partRow);
+  }
+  partRow.lastChild.textContent = t;
+  const now = Date.now(); if (now - scrollT > 300) { scrollT = now; partRow.scrollIntoView({ block: "nearest" }); }
 }
 const plain = () => segs.map(s => s.text.trim()).filter(Boolean).join(mode === "live" ? " " : "\n");
 function count() {
@@ -426,8 +440,7 @@ function roundEnded() {
 function addFinal(text) {
   if (discard) return;
   text = text.replace(/^\s+/, segs.length ? " " : "").trim(); if (!text) return;
-  segs.push({ t: Math.max(0, elapsed() - 2), e: null, text }); partial = ""; save(); render();
-  $("sheet").lastElementChild.scrollIntoView({ block: "nearest" });
+  segs.push({ t: Math.max(0, elapsed() - 2), e: null, text }); setPartial(""); appendSeg();
 }
 function liveErr(m) { $("liveErr").hidden = !m; $("liveErr").textContent = m || ""; }
 const langCode = () => { const v = $("lang").value; return v === "auto" ? "th" : v; };
@@ -550,8 +563,7 @@ function showKb(why) {
 }
 function kbCommit() {
   const v = $("kbIn").value.trim(); if (!v) return;
-  segs.push({ t: null, e: null, text: v }); $("kbIn").value = ""; try { localStorage.removeItem("stt-kb"); } catch (e) {} save(); render();
-  $("sheet").lastElementChild.scrollIntoView({ block: "nearest" });
+  segs.push({ t: null, e: null, text: v }); $("kbIn").value = ""; try { localStorage.removeItem("stt-kb"); } catch (e) {} appendSeg();
 }
 $("kbAdd").addEventListener("click", kbCommit);
 $("kbIn").addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); kbCommit(); } });
@@ -587,6 +599,17 @@ $("file").addEventListener("change", (e) => pick(e.target.files[0]));
 $("recIn").addEventListener("change", (e) => pick(e.target.files[0]));
 const phone = matchMedia("(pointer:coarse)").matches || /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
 if (phone) $("model").value = "onnx-community/whisper-base"; else $("recBtn").hidden = true;
+// without a GPU, Whisper small runs several times slower than real time: start on base there
+(async () => {
+  let gpu = false;
+  try { gpu = !!(navigator.gpu && await navigator.gpu.requestAdapter()); } catch (e) {}
+  if (!gpu) {
+    $("model").value = "onnx-community/whisper-base";
+    const o = $("model").querySelector('option[value$="small"]'); if (o) o.textContent = "small — แม่นกว่า แต่ช้าบนเครื่องนี้ (ไม่มี WebGPU)";
+  }
+})();
+window.addEventListener("pagehide", () => save());
+document.addEventListener("visibilitychange", () => { if (document.hidden) save(); });
 const drop = $("drop");
 ["dragenter", "dragover"].forEach(ev => drop.addEventListener(ev, (e) => { e.preventDefault(); drop.classList.add("over"); }));
 ["dragleave", "drop"].forEach(ev => drop.addEventListener(ev, (e) => { e.preventDefault(); drop.classList.remove("over"); }));
@@ -598,7 +621,8 @@ $("run").addEventListener("click", async () => {
   if (!audio || busy) return;
   busy = true; $("run").disabled = true; fileNote("");
   let webgpu = false;
-  try { webgpu = !!(navigator.gpu && await navigator.gpu.requestAdapter()); } catch (e) {}
+  let f16 = false;
+  try { const ad = navigator.gpu && await navigator.gpu.requestAdapter(); webgpu = !!ad; f16 = !!(ad && ad.features && ad.features.has("shader-f16")); } catch (e) {}
   const model = $("model").value;
   if (model.includes("large") && !webgpu) fileNote("เครื่องนี้ไม่มี WebGPU — large-v3-turbo จะช้ามาก แนะนำ small");
   if (!worker) {
@@ -634,7 +658,7 @@ $("run").addEventListener("click", async () => {
   };
   const lang = $("lang").value;
   const copy = audio.slice();
-  worker.postMessage({ model, audio: copy, language: lang === "auto" ? null : lang, webgpu }, [copy.buffer]);
+  worker.postMessage({ model, audio: copy, language: lang === "auto" ? null : lang, webgpu, f16 }, [copy.buffer]);
 });
 }
 </script>
