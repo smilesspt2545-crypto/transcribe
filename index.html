@@ -93,7 +93,8 @@ audio{width:100%;margin-top:12px}
     <div class="sub"><span class="clock" id="clock">00:00</span> · <span id="limit">บันทึกได้สูงสุด 3 ชั่วโมง</span> · <span id="engine">กำลังตรวจระบบถอดเสียง…</span></div>
     <div class="fileRow" id="cont" hidden><button id="contBtn" class="primary">พูดต่อ</button></div>
     <div class="note err" id="liveErr" hidden></div>
-    <div class="fileRow"><button id="reset">ล้างการอัดเสียง</button></div>
+    <div class="fileRow"><button id="reset">ล้างการอัดเสียง</button><button id="refine" class="primary" hidden>ถอดช่วงล่าสุดซ้ำด้วย Whisper ให้แม่นขึ้น</button></div>
+    <label class="chk" id="keepBox" hidden><input type="checkbox" id="keepAudio"> อัดเสียงเก็บไว้ด้วย เพื่อถอดซ้ำให้แม่นขึ้นหลังพูดจบ</label>
   </div>
   <div id="kb" class="kb" hidden>
     <div class="kbHead" id="kbHead" hidden><strong>พูดผ่านคีย์บอร์ด</strong><span class="sub">ใช้ได้ทันที ไม่ต้องเข้าสู่ระบบ</span></div>
@@ -105,6 +106,11 @@ audio{width:100%;margin-top:12px}
 <style>
 .kb{grid-column:1/-1;width:100%;border-top:1px solid var(--line);padding-top:14px}
 .kbMode{grid-template-columns:1fr}
+.chk{display:flex;gap:8px;align-items:center;font-size:14px;color:var(--mut);margin-top:10px;cursor:pointer}
+.chk input{width:20px;height:20px;accent-color:var(--rec)}
+.fix{margin:0 0 12px;border:1px solid var(--line);border-radius:12px;padding:10px 14px}
+.fix summary{cursor:pointer;font-weight:500;min-height:28px}
+.fix textarea{width:100%;font:inherit;font-size:16px;border:1px solid var(--line);border-radius:10px;padding:10px;background:var(--paper);color:var(--ink)}
 .kbMode>.mic,.kbMode #liveSt,.kbMode .sub:has(>#clock){display:none}
 .kbMode .kb{order:-1;border-top:0;padding-top:0}
 .kbHead{display:flex;flex-wrap:wrap;gap:4px 10px;align-items:baseline;font-size:18px}
@@ -183,6 +189,12 @@ select{max-width:100%}
     <button id="clear">ล้าง</button>
   </div>
 </div>
+<details class="fix" id="fixBox">
+  <summary>แก้คำผิดอัตโนมัติ <span class="sub" id="fixCount"></span></summary>
+  <p class="sub">ใส่บรรทัดละคู่ในรูปแบบ <code>คำที่ระบบได้ยินผิด = คำที่ถูก</code> เช่น ชื่อคน ชื่อบริษัท หรือศัพท์เฉพาะ ระบบจะแก้ให้ทุกครั้งที่มีข้อความใหม่</p>
+  <textarea id="fixIn" rows="4" placeholder="ตัวอย่าง:&#10;แคลอด = Claude&#10;กิตฮับ = GitHub"></textarea>
+  <div class="fileRow"><button id="fixAll">ใช้กับข้อความที่มีอยู่ตอนนี้ด้วย</button></div>
+</details>
 <div class="sheet" id="sheet"><div class="empty">ข้อความที่ถอดได้จะแสดงที่นี่</div></div>
 <p class="note">ข้อความถูกเก็บเป็นฉบับร่างในเบราว์เซอร์นี้ ปิดแล้วเปิดใหม่ก็ยังอยู่ · ตัวอย่างไม่มี — ทุกอย่างที่เห็นคือสิ่งที่คุณถอด</p>
 </div>
@@ -437,9 +449,54 @@ function roundEnded() {
     $("cont").hidden = false; $("contBtn").focus(); chime();
   });
 }
+/* user word corrections */
+let fixes = [];
+function parseFixes() {
+  fixes = $("fixIn").value.split("\n").map(l => l.split(/\s*(?:=|→|->)\s*/)).filter(a => a.length >= 2 && a[0].trim()).map(a => [a[0].trim(), a.slice(1).join("=").trim()]);
+  fixes.sort((a, b) => b[0].length - a[0].length);
+  $("fixCount").textContent = fixes.length ? "(" + fixes.length + " คำ)" : "";
+}
+const applyFix = (t) => { for (const [a, b] of fixes) t = t.split(a).join(b); return t; };
+try { $("fixIn").value = localStorage.getItem("stt-fix") || ""; } catch (e) {}
+parseFixes();
+$("fixIn").addEventListener("input", () => { parseFixes(); try { localStorage.setItem("stt-fix", $("fixIn").value); } catch (e) {} });
+$("fixAll").addEventListener("click", () => { let n = 0; segs.forEach(s => { const t = applyFix(s.text); if (t !== s.text) { s.text = t; n++; } }); save(); render(); toast("แก้แล้ว " + n + " ช่วง"); });
+
+/* keep the audio while speaking, so the last session can be re-transcribed with Whisper */
+let mrec = null, mstream = null, chunks = [], recBlob = null, sess = null, refineInfo = null, dropRec = false;
+const canKeep = !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia && window.MediaRecorder);
+async function startKeep() {
+  if (!canKeep || !$("keepAudio").checked || mrec) return;
+  try {
+    mstream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 } });
+    chunks = []; mrec = new MediaRecorder(mstream);
+    mrec.ondataavailable = (e) => { if (e.data && e.data.size) chunks.push(e.data); };
+    mrec.onstop = () => {
+      mstream.getTracks().forEach(t => t.stop()); mstream = null; mrec = null;
+      if (dropRec || !chunks.length) { recBlob = null; $("refine").hidden = true; dropRec = false; return; }
+      recBlob = new Blob(chunks, { type: chunks[0].type || "audio/webm" }); chunks = [];
+      $("refine").hidden = false;
+    };
+    mrec.start(1000);
+  } catch (e) { mrec = null; }
+}
+function stopKeep(drop) {
+  if (mrec && mrec.state !== "inactive") { dropRec = !!drop; mrec.stop(); }
+  else if (drop) { recBlob = null; $("refine").hidden = true; }
+}
+$("refine").addEventListener("click", async () => {
+  if (!recBlob || busy) return;
+  refineInfo = sess && segs.length >= sess.start ? { start: sess.start, count: segs.length - sess.start, offset: sess.offset } : null;
+  setMode("file");
+  let gpu = false; try { gpu = !!(navigator.gpu && await navigator.gpu.requestAdapter()); } catch (e) {}
+  $("model").value = gpu ? "onnx-community/whisper-large-v3-turbo" : (phone ? "onnx-community/whisper-base" : "onnx-community/whisper-small");
+  await pick(new File([recBlob], "การอัดเสียงล่าสุด.webm", { type: recBlob.type }));
+  if (audio) $("run").click();
+});
+
 function addFinal(text) {
   if (discard) return;
-  text = text.replace(/^\s+/, segs.length ? " " : "").trim(); if (!text) return;
+  text = applyFix(text.replace(/^\s+/, segs.length ? " " : "")).trim(); if (!text) return;
   segs.push({ t: Math.max(0, elapsed() - 2), e: null, text }); setPartial(""); appendSeg();
 }
 function liveErr(m) { $("liveErr").hidden = !m; $("liveErr").textContent = m || ""; }
@@ -453,8 +510,9 @@ function startNative() {
     setPartial(inter);
   };
   rec.onerror = (ev) => { if (ev.error === "not-allowed" || ev.error === "service-not-allowed") { live = false; setLive(false); if (inClaude) { showKb("ไมค์ของเบราว์เซอร์ใช้ในหน้านี้ไม่ได้"); } else denied(); } };
-  rec.onend = () => { if (live) { try { rec.start(); } catch (e) {} } };
-  rec.start(); setLive(true);
+  rec.onend = () => { if (live) { try { rec.start(); } catch (e) {} } else stopKeep(); };
+  sess = { start: segs.length, offset: base }; stopKeep(true); recBlob = null;
+  rec.start(); setLive(true); startKeep();
 }
 /* permission dialog */
 const PERM = "stt-mic-ok";
@@ -489,12 +547,12 @@ $("reset").addEventListener("click", () => {
   if (!b.dataset.arm) { b.dataset.arm = "1"; b.textContent = "กดอีกครั้งเพื่อยืนยันการล้าง"; setTimeout(() => { delete b.dataset.arm; b.textContent = "ล้างการอัดเสียง"; }, 3000); return; }
   delete b.dataset.arm; b.textContent = "ล้างการอัดเสียง";
   if (live) {
-    discard = true; live = false;
+    discard = true; live = false; stopKeep(true);
     const done = () => { discard = false; };
     if (dict) dict.stop().finally(done); else if (rec) { rec.stop(); setTimeout(done, 800); }
   }
   setLive(false); base = 0; maxed = false; $("cont").hidden = true; $("clock").textContent = "00:00"; $("limit").textContent = "บันทึกได้สูงสุด 3 ชั่วโมง";
-  segs = []; partial = ""; save(); render(); liveErr("");
+  segs = []; partial = ""; save(); render(); liveErr(""); stopKeep(true); sess = null;
   toast("ล้างการอัดเสียงแล้ว");
 });
 
@@ -563,7 +621,7 @@ function showKb(why) {
 }
 function kbCommit() {
   const v = $("kbIn").value.trim(); if (!v) return;
-  segs.push({ t: null, e: null, text: v }); $("kbIn").value = ""; try { localStorage.removeItem("stt-kb"); } catch (e) {} appendSeg();
+  segs.push({ t: null, e: null, text: applyFix(v) }); $("kbIn").value = ""; try { localStorage.removeItem("stt-kb"); } catch (e) {} appendSeg();
 }
 $("kbAdd").addEventListener("click", kbCommit);
 $("kbIn").addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); kbCommit(); } });
@@ -609,6 +667,14 @@ if (phone) $("model").value = "onnx-community/whisper-base"; else $("recBtn").hi
   }
 })();
 window.addEventListener("pagehide", () => save());
+// "keep audio" only where the page can open the mic itself (not inside Claude's frame)
+setTimeout(() => {
+  if (!canKeep || inClaude || !SR) return;
+  let v = null; try { v = localStorage.getItem("stt-keep"); } catch (e) {}
+  $("keepAudio").checked = v == null ? !phone : v === "1";
+  $("keepBox").hidden = false;
+}, 900);
+$("keepAudio").addEventListener("change", () => { try { localStorage.setItem("stt-keep", $("keepAudio").checked ? "1" : "0"); } catch (e) {} });
 document.addEventListener("visibilitychange", () => { if (document.hidden) save(); });
 const drop = $("drop");
 ["dragenter", "dragover"].forEach(ev => drop.addEventListener(ev, (e) => { e.preventDefault(); drop.classList.add("over"); }));
@@ -647,10 +713,16 @@ $("run").addEventListener("click", async () => {
     } else if (m.type === "done") {
       const ch = (m.out && m.out.chunks) || [];
       const add = ch.length ? ch.map(c => ({ t: c.timestamp[0], e: c.timestamp[1], text: String(c.text || "").trim() })) : [{ t: 0, e: null, text: String((m.out && m.out.text) || "").trim() }];
-      segs = segs.concat(add.filter(s => s.text)); partial = ""; save(); render();
+      const got = add.filter(s => s.text).map(s => (s.text = applyFix(s.text), s));
+      if (refineInfo) {
+        got.forEach(s => { if (s.t != null) s.t += refineInfo.offset; if (s.e != null) s.e += refineInfo.offset; });
+        segs.splice(refineInfo.start, refineInfo.count, ...got); refineInfo = null; toast("แทนที่ช่วงล่าสุดด้วยผลจาก Whisper แล้ว");
+      } else segs = segs.concat(got);
+      partial = ""; save(); render();
       $("fileSt").textContent = "เสร็จใน " + ((Date.now() - startAt) / 1000).toFixed(1) + " วินาที · " + fileName;
       busy = false; $("run").disabled = false;
     } else if (m.type === "error") {
+      refineInfo = null;
       partial = ""; render(); busy = false; $("run").disabled = false; $("fileSt").textContent = "ถอดความไม่สำเร็จ";
       const blocked = /fetch|network|Failed to|CSP|Content Security/i.test(m.msg);
       fileNote(blocked && inClaude ? "หน้านี้ใน Claude ดาวน์โหลดโมเดล Whisper ไม่ได้ — ดาวน์โหลดไฟล์ HTML นี้แล้วเปิดใน Chrome/Edge เพื่อใช้โหมดไฟล์" : "เกิดข้อผิดพลาด: " + m.msg, true);
