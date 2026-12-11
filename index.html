@@ -92,6 +92,8 @@ audio{width:100%;margin-top:12px}
     <div class="st" id="liveSt">กดปุ่มแดงเพื่อเริ่มพูด</div>
     <div class="sub"><span class="clock" id="clock">00:00</span> · <span id="limit">บันทึกได้สูงสุด 3 ชั่วโมง</span> · <span id="engine">กำลังตรวจระบบถอดเสียง…</span></div>
     <div class="fileRow" id="cont" hidden><button id="contBtn" class="primary">พูดต่อ</button></div>
+    <div class="lvlBox" id="lvlBox" hidden><span class="sub">ระดับเสียง</span><span class="lvl"><i id="lvl"></i></span></div>
+    <div class="note" id="quiet" hidden>เสียงค่อนข้างเบา — ลองพูดดังขึ้นหรือขยับเข้าใกล้ไมค์</div>
     <div class="note err" id="liveErr" hidden></div>
     <div class="fileRow"><button id="reset">ล้างการอัดเสียง</button><button id="refine" class="primary" hidden>ถอดช่วงล่าสุดซ้ำด้วย Whisper ให้แม่นขึ้น</button></div>
     <label class="chk" id="keepBox" hidden><input type="checkbox" id="keepAudio"> อัดเสียงเก็บไว้ด้วย เพื่อถอดซ้ำให้แม่นขึ้นหลังพูดจบ</label>
@@ -106,6 +108,9 @@ audio{width:100%;margin-top:12px}
 <style>
 .kb{grid-column:1/-1;width:100%;border-top:1px solid var(--line);padding-top:14px}
 .kbMode{grid-template-columns:1fr}
+.lvlBox{display:flex;gap:10px;align-items:center;margin-top:8px}
+.lvl{flex:0 1 220px;height:8px;border-radius:4px;background:var(--paper);overflow:hidden}
+.lvl i{display:block;height:100%;width:0;background:var(--ok);transition:width .08s linear}
 .chk{display:flex;gap:8px;align-items:center;font-size:14px;color:var(--mut);margin-top:10px;cursor:pointer}
 .chk input{width:20px;height:20px;accent-color:var(--rec)}
 .fix{margin:0 0 12px;border:1px solid var(--line);border-radius:12px;padding:10px 14px}
@@ -465,24 +470,57 @@ $("fixAll").addEventListener("click", () => { let n = 0; segs.forEach(s => { con
 /* keep the audio while speaking, so the last session can be re-transcribed with Whisper */
 let mrec = null, mstream = null, chunks = [], recBlob = null, sess = null, refineInfo = null, dropRec = false;
 const canKeep = !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia && window.MediaRecorder);
+let actx = null, meterRaf = 0, quietSince = 0;
 async function startKeep() {
-  if (!canKeep || !$("keepAudio").checked || mrec) return;
+  if (!canKeep || inClaude || mstream) return;
+  const want = $("keepAudio").checked;
+  if (phone && !want) return;                 // phones: opening a 2nd mic stream can starve the recogniser
   try {
     mstream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 } });
+    startMeter(mstream);
+    if (!want) return;
     chunks = []; mrec = new MediaRecorder(mstream);
     mrec.ondataavailable = (e) => { if (e.data && e.data.size) chunks.push(e.data); };
     mrec.onstop = () => {
-      mstream.getTracks().forEach(t => t.stop()); mstream = null; mrec = null;
+      endStream(); mrec = null;
       if (dropRec || !chunks.length) { recBlob = null; $("refine").hidden = true; dropRec = false; return; }
       recBlob = new Blob(chunks, { type: chunks[0].type || "audio/webm" }); chunks = [];
       $("refine").hidden = false;
     };
     mrec.start(1000);
-  } catch (e) { mrec = null; }
+  } catch (e) { mrec = null; endStream(); }
+}
+function endStream() {
+  if (mstream) { mstream.getTracks().forEach(t => t.stop()); mstream = null; }
+  cancelAnimationFrame(meterRaf); if (actx) { actx.close().catch(() => {}); actx = null; }
+  $("lvlBox").hidden = true; $("quiet").hidden = true;
 }
 function stopKeep(drop) {
   if (mrec && mrec.state !== "inactive") { dropRec = !!drop; mrec.stop(); }
-  else if (drop) { recBlob = null; $("refine").hidden = true; }
+  else { endStream(); if (drop) { recBlob = null; $("refine").hidden = true; } }
+}
+/* input level meter: shows the mic is hearing you, warns when the voice is too quiet */
+function startMeter(stream) {
+  try {
+    actx = new (window.AudioContext || window.webkitAudioContext)();
+    const an = actx.createAnalyser(); an.fftSize = 1024;
+    actx.createMediaStreamSource(stream).connect(an);
+    const buf = new Float32Array(an.fftSize); $("lvlBox").hidden = false; quietSince = Date.now();
+    let lastSpeech = Date.now();
+    const loop = () => {
+      an.getFloatTimeDomainData(buf);
+      let sum = 0; for (let i = 0; i < buf.length; i++) sum += buf[i] * buf[i];
+      const rms = Math.sqrt(sum / buf.length), lv = Math.min(1, rms * 12);
+      $("lvl").style.width = (lv * 100).toFixed(0) + "%";
+      const now = Date.now();
+      if (rms > 0.02) lastSpeech = now;
+      // weak signal for a while but not silence: voice too quiet / mic too far
+      if (rms > 0.003 && rms < 0.015) { if (!quietSince) quietSince = now; } else quietSince = 0;
+      $("quiet").hidden = !(live && quietSince && now - quietSince > 4000 && now - lastSpeech > 4000);
+      meterRaf = requestAnimationFrame(loop);
+    };
+    loop();
+  } catch (e) {}
 }
 $("refine").addEventListener("click", async () => {
   if (!recBlob || busy) return;
@@ -502,15 +540,25 @@ function addFinal(text) {
 function liveErr(m) { $("liveErr").hidden = !m; $("liveErr").textContent = m || ""; }
 const langCode = () => { const v = $("lang").value; return v === "auto" ? "th" : v; };
 
+let lastEv = 0, dog = null;
+function flushPartial() { const p = (partial || "").trim(); if (p && !discard) addFinal(p); else setPartial(""); }
 function startNative() {
   rec = new SR(); rec.lang = langCode() === "th" ? "th-TH" : "en-US"; rec.continuous = true; rec.interimResults = true;
   rec.onresult = (ev) => {
+    lastEv = Date.now();
     let inter = "";
     for (let i = ev.resultIndex; i < ev.results.length; i++) { const r = ev.results[i]; if (r.isFinal) addFinal(r[0].transcript); else inter += r[0].transcript; }
     setPartial(inter);
   };
   rec.onerror = (ev) => { if (ev.error === "not-allowed" || ev.error === "service-not-allowed") { live = false; setLive(false); if (inClaude) { showKb("ไมค์ของเบราว์เซอร์ใช้ในหน้านี้ไม่ได้"); } else denied(); } };
-  rec.onend = () => { if (live) { try { rec.start(); } catch (e) {} } else stopKeep(); };
+  // Chrome sometimes ends a session without finalising the words in progress: keep them
+  rec.onend = () => { flushPartial(); if (live) { try { rec.start(); lastEv = Date.now(); } catch (e) {} } else stopKeep(); };
+  rec.onstart = rec.onspeechstart = rec.onaudiostart = () => { lastEv = Date.now(); };
+  lastEv = Date.now(); clearInterval(dog);
+  dog = setInterval(() => {                    // recogniser silently stalled? restart it
+    if (!live || !rec) { clearInterval(dog); return; }
+    if (Date.now() - lastEv > 20000) { flushPartial(); lastEv = Date.now(); try { rec.abort(); } catch (e) {} }
+  }, 5000);
   sess = { start: segs.length, offset: base }; stopKeep(true); recBlob = null;
   rec.start(); setLive(true); startKeep();
 }
