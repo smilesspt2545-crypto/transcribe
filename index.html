@@ -193,6 +193,7 @@ select{max-width:100%}
     <button id="dlTxt">TXT</button>
     <button id="dlSrt">SRT</button>
     <button id="dlPdf">PDF</button>
+    <button id="dedupe" title="ตัดคำหรือประโยคที่ Whisper พูดวนซ้ำ">ลบคำซ้ำ</button>
     <button id="clear">ล้าง</button>
   </div>
 </div>
@@ -227,7 +228,7 @@ async function job(d) {
     await load(d);
     if (d.op === "load") { self.postMessage({ kind: d.kind, type: "loaded" }); return; }
     if (d.op === "utt") {
-      const opts = { task: "transcribe" };
+      const opts = { task: "transcribe", no_repeat_ngram_size: 6 };
       if (d.language) opts.language = d.language;
       const out = await asr(d.audio, opts);
       self.postMessage({ kind: d.kind, type: "utt", id: d.id, text: String(out.text || "") });
@@ -238,7 +239,7 @@ async function job(d) {
       skip_prompt: true, skip_special_tokens: true,
       callback_function: (t) => self.postMessage({ kind: d.kind, type: "tok", t })
     });
-    const opts = { task: "transcribe", chunk_length_s: 30, stride_length_s: 5, return_timestamps: true, streamer };
+    const opts = { task: "transcribe", chunk_length_s: 30, stride_length_s: 5, return_timestamps: true, no_repeat_ngram_size: 6, streamer };
     if (d.language) opts.language = d.language;
     const out = await asr(d.audio, opts);
     self.postMessage({ kind: d.kind, type: "done", out });
@@ -558,9 +559,40 @@ function hiMsg(m) {
     hiStatus("ใช้ Whisper ในหน้านี้ไม่ได้ จึงใช้ข้อความจาก Google แทน");
   }
 }
+/* Whisper sometimes loops ("รัก รัก รัก …") or repeats one line every few seconds: collapse that */
+function collapseRepeats(t) {
+  let s = String(t || "").replace(/\s+/g, " ").trim(), prev;
+  do {
+    prev = s;
+    s = s.replace(/(^|\s)(\S+(?:\s\S+){1,5}?)(?:\s\2)+(?=\s|$)/g, "$1$2");      // same 2–6 word phrase twice in a row
+    s = s.replace(/(^|\s)(\S+)(?:\s\2){2,}(?=\s|$)/g, "$1$2");                       // same word 3+ times in a row
+    s = s.replace(/(\S{2,12}?)\1{3,}/g, "$1");                                          // same piece glued 4+ times
+  } while (s !== prev);
+  return s;
+}
+function tidySegs(list) {
+  const out = [];
+  for (const x of list) {
+    const text = collapseRepeats(x.text);
+    if (!text || isHallu(text)) continue;
+    const last = out[out.length - 1];
+    const gap = last && last.e != null && x.t != null ? x.t - last.e : (last && last.t != null && x.t != null ? x.t - last.t : 0);
+    // same line again right after, or a cut-off copy of it ("ข้า บ้างไป", "ข้า"): keep one line
+    if (last && gap < 15 && (last.text === text || (text.length < last.text.length && last.text.startsWith(text)))) { if (x.e != null) last.e = x.e; continue; }
+    out.push({ t: x.t, e: x.e, text });
+  }
+  return out;
+}
+const isHallu = (t) => { const bare = t.replace(/[\s.,!?…"'()\[\]-]/g, ""); return !bare || HALLU.test(bare) || HALLU.test(t.replace(/[.!?…]+$/, "")); };
+$("dedupe").addEventListener("click", () => {
+  const before = segs.length, chars = segs.reduce((n, x) => n + x.text.length, 0);
+  segs = tidySegs(segs); save(); render();
+  const cut = chars - segs.reduce((n, x) => n + x.text.length, 0);
+  toast(cut || before - segs.length ? "ลบคำซ้ำแล้ว " + cut.toLocaleString() + " ตัวอักษร · รวม " + (before - segs.length) + " บรรทัด" : "ไม่พบคำซ้ำ");
+});
 const HALLU = /^(ขอบคุณ(ที่รับชม|มาก)?(ครับ|ค่ะ|คะ)?|ซับ(ไตเติ้ล|ไทย).*|คำบรรยาย.*|subtitles?( by)?.*|thank you( for watching)?|you|bye)$/i;
 function cleanW(text, u) {
-  let t = String(text || "").replace(/\s+/g, " ").trim();
+  let t = collapseRepeats(text);
   if (!t) return "";
   const bare = t.replace(/[\s.,!?…"'()\[\]-]/g, "");
   if (!bare || HALLU.test(bare) || HALLU.test(t.replace(/[.!?…]+$/, ""))) return "";
@@ -948,8 +980,11 @@ $("run").addEventListener("click", async () => {
       try {
         const res = await runBlock(blocks[bi], plan[pi], bi);
         setPartial("");
-        if (ref) got.push(...res);
-        else { for (const x of res) { segs.push(x); appendSeg(); } }
+        const prevLast = ref ? got[got.length - 1] : segs[segs.length - 1];
+        const clean = tidySegs(res);
+        if (prevLast && clean[0] && clean[0].text === prevLast.text) { if (clean[0].e != null) prevLast.e = clean[0].e; clean.shift(); }
+        if (ref) got.push(...clean);
+        else { for (const x of clean) { segs.push(x); appendSeg(); } }
         break;
       } catch (err) {
         const msg = String(err && err.message || err);
