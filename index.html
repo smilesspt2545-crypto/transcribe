@@ -208,16 +208,16 @@ select{max-width:100%}
 <div class="toast" id="toast"></div>
 
 <script type="text/plain" id="workerSrc">
-import { pipeline, TextStreamer } from "https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.5.1";
+import { pipeline, TextStreamer } from "https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.8.1";
 let asr = null, cur = "", chain = Promise.resolve();
 async function load(d) {
-  const key = d.model + d.webgpu + d.f16;
+  const key = d.model + d.webgpu + d.f16 + !!d.safe;
   if (asr && cur === key) return;
   if (asr && asr.dispose) await asr.dispose();
   asr = null;
   asr = await pipeline("automatic-speech-recognition", d.model, {
     device: d.webgpu ? "webgpu" : "wasm",
-    dtype: d.webgpu ? { encoder_model: d.f16 ? "fp16" : "fp32", decoder_model_merged: d.f16 ? "q4f16" : "q4" } : "q8",
+    dtype: d.webgpu ? (d.safe ? { encoder_model: "fp32", decoder_model_merged: "q4" } : { encoder_model: d.f16 ? "fp16" : "fp32", decoder_model_merged: d.f16 ? "q4f16" : "q4" }) : "q8",
     progress_callback: (p) => self.postMessage({ kind: d.kind, type: "load", p })
   });
   cur = key;
@@ -243,6 +243,9 @@ async function job(d) {
     const out = await asr(d.audio, opts);
     self.postMessage({ kind: d.kind, type: "done", out });
   } catch (err) {
+    // a failed GPU run can leave the sessions unusable ("invalid session id"): drop them so the next job reloads cleanly
+    try { if (asr && asr.dispose) await asr.dispose(); } catch (e) {}
+    asr = null; cur = "";
     self.postMessage({ kind: d.kind, type: "error", id: d.id, msg: String((err && err.message) || err) });
   }
 }
@@ -877,50 +880,104 @@ drop.addEventListener("drop", (e) => pick(e.dataTransfer.files[0]));
 
 const files = {};
 function prog(p) { $("progBox").hidden = false; $("prog").style.width = Math.min(100, p) + "%"; }
+/* long files are cut into ~5-minute blocks at quiet points, so a GPU failure costs one block, not the whole file */
+function splitBlocks(a, rate) {
+  const BL = 300 * rate, WIN = 10 * rate, F = Math.round(0.1 * rate), out = [];
+  if (a.length <= BL + 30 * rate) return [{ data: a, off: 0 }];
+  let start = 0;
+  while (a.length - start > BL + 30 * rate) {
+    const target = start + BL; let best = target, bestE = Infinity;
+    for (let i = target - WIN; i < target + WIN; i += F) {
+      let e = 0; for (let j = i; j < i + F; j++) e += a[j] * a[j];
+      if (e < bestE) { bestE = e; best = i + (F >> 1); }
+    }
+    out.push({ data: a.slice(start, best), off: start / rate }); start = best;
+  }
+  out.push({ data: a.slice(start), off: start / rate });
+  return out;
+}
+const SMALL = "onnx-community/whisper-small";
 $("run").addEventListener("click", async () => {
   if (!audio || busy) return;
   busy = true; $("run").disabled = true; fileNote("");
-  let webgpu = false;
-  let f16 = false;
+  let webgpu = false, f16 = false;
   try { const ad = navigator.gpu && await navigator.gpu.requestAdapter(); webgpu = !!ad; f16 = !!(ad && ad.features && ad.features.has("shader-f16")); } catch (e) {}
-  const model = $("model").value;
-  if (model.includes("large") && !webgpu) fileNote("เครื่องนี้ไม่มี WebGPU — large-v3-turbo จะช้ามาก แนะนำ small");
-  getWorker();
-  const startAt = Date.now(); let streamed = "";
-  $("fileSt").textContent = "กำลังโหลดโมเดล (ครั้งแรกเท่านั้น จากนั้นเก็บแคชไว้)…"; prog(0);
-  fileHandler = (m) => {
-    if (m.type === "load" && m.p.status === "progress") {
-      files[m.p.file] = { l: m.p.loaded || 0, t: m.p.total || 0 };
-      let l = 0, t = 0; for (const k in files) { l += files[k].l; t += files[k].t; }
-      prog(t ? l / t * 100 : 0);
-      $("fileSt").textContent = "โหลดโมเดล " + (l / 1048576).toFixed(0) + " / " + (t / 1048576).toFixed(0) + " MB";
-    } else if (m.type === "ready") {
-      $("fileSt").textContent = "กำลังถอดความ " + (webgpu ? "(WebGPU)" : "(CPU)") + "…"; prog(100);
-      setPartial(" ");
-    } else if (m.type === "tok") {
-      streamed += m.t; setPartial(streamed.slice(-400));
-      $("fileSt").textContent = "กำลังถอดความ… " + fmt((Date.now() - startAt) / 1000);
-    } else if (m.type === "done") {
-      const ch = (m.out && m.out.chunks) || [];
-      const add = ch.length ? ch.map(c => ({ t: c.timestamp[0], e: c.timestamp[1], text: String(c.text || "").trim() })) : [{ t: 0, e: null, text: String((m.out && m.out.text) || "").trim() }];
-      const got = add.filter(s => s.text).map(s => (s.text = applyFix(s.text), s));
-      if (refineInfo) {
-        got.forEach(s => { if (s.t != null) s.t += refineInfo.offset; if (s.e != null) s.e += refineInfo.offset; });
-        segs.splice(refineInfo.start, refineInfo.count, ...got); refineInfo = null; toast("แทนที่ช่วงล่าสุดด้วยผลจาก Whisper แล้ว");
-      } else segs = segs.concat(got);
-      partial = ""; save(); render();
-      $("fileSt").textContent = "เสร็จใน " + ((Date.now() - startAt) / 1000).toFixed(1) + " วินาที · " + fileName;
-      busy = false; $("run").disabled = false;
-    } else if (m.type === "error") {
-      refineInfo = null;
-      partial = ""; render(); busy = false; $("run").disabled = false; $("fileSt").textContent = "ถอดความไม่สำเร็จ";
-      const blocked = /fetch|network|Failed to|CSP|Content Security/i.test(m.msg);
-      fileNote(blocked && inClaude ? "หน้านี้ใน Claude ดาวน์โหลดโมเดล Whisper ไม่ได้ — ดาวน์โหลดไฟล์ HTML นี้แล้วเปิดใน Chrome/Edge เพื่อใช้โหมดไฟล์" : "เกิดข้อผิดพลาด: " + m.msg, true);
+  const chosen = $("model").value;
+  if (chosen.includes("large") && !webgpu) fileNote("เครื่องนี้ไม่มี WebGPU — จะใช้ small บน CPU แทน");
+  // settings to try in order, each safer than the last
+  const plan = [];
+  if (webgpu) {
+    plan.push({ model: chosen, webgpu: true, f16, safe: false });
+    plan.push({ model: chosen, webgpu: true, f16: false, safe: true });
+    if (chosen !== SMALL) plan.push({ model: SMALL, webgpu: true, f16: false, safe: true });
+  }
+  plan.push({ model: chosen.includes("large") ? SMALL : chosen, webgpu: false, f16: false, safe: false });
+  const lang = $("lang").value, language = lang === "auto" ? null : lang;
+  const blocks = splitBlocks(audio, 16000), n = blocks.length;
+  const ref = refineInfo; refineInfo = null;
+  const got = []; let pi = 0, failed = null;
+  const startAt = Date.now(), dur = audio.length / 16000;
+  getWorker(); prog(0);
+  $("fileSt").textContent = "กำลังโหลดโมเดล (ครั้งแรกเท่านั้น จากนั้นเก็บแคชไว้)…";
+  const runBlock = (blk, cfg, bi) => new Promise((resolve, reject) => {
+    let streamed = "";
+    fileHandler = (m) => {
+      if (m.type === "load" && m.p.status === "progress") {
+        files[m.p.file] = { l: m.p.loaded || 0, t: m.p.total || 0 };
+        let l = 0, t = 0; for (const k in files) { l += files[k].l; t += files[k].t; }
+        prog(t ? l / t * 100 : 0);
+        $("fileSt").textContent = "โหลดโมเดล " + (l / 1048576).toFixed(0) + " / " + (t / 1048576).toFixed(0) + " MB";
+      } else if (m.type === "ready") {
+        prog(bi / n * 100);
+        $("fileSt").textContent = "กำลังถอดความ" + (n > 1 ? " ช่วง " + (bi + 1) + "/" + n : "") + (cfg.webgpu ? " (การ์ดจอ)" : " (CPU)") + "…";
+        setPartial(" ");
+      } else if (m.type === "tok") {
+        streamed += m.t; setPartial(streamed.slice(-400));
+      } else if (m.type === "done") {
+        const ch = (m.out && m.out.chunks) || [];
+        const add = ch.length ? ch.map(c => ({ t: c.timestamp[0], e: c.timestamp[1], text: String(c.text || "").trim() }))
+                              : [{ t: 0, e: null, text: String((m.out && m.out.text) || "").trim() }];
+        resolve(add.filter(x => x.text).map(x => ({ t: x.t == null ? blk.off : x.t + blk.off, e: x.e == null ? null : x.e + blk.off, text: applyFix(x.text) })));
+      } else if (m.type === "error") reject(new Error(m.msg));
+    };
+    const copy = blk.data.slice();
+    worker.postMessage({ kind: "file", op: "file", audio: copy, language, ...cfg }, [copy.buffer]);
+  });
+  outer: for (let bi = 0; bi < n; bi++) {
+    for (;;) {
+      try {
+        const res = await runBlock(blocks[bi], plan[pi], bi);
+        setPartial("");
+        if (ref) got.push(...res);
+        else { for (const x of res) { segs.push(x); appendSeg(); } }
+        break;
+      } catch (err) {
+        const msg = String(err && err.message || err);
+        if (/fetch|network|Failed to|CSP|Content Security/i.test(msg)) { failed = msg; break outer; }
+        pi++;
+        if (pi >= plan.length) { failed = msg; break outer; }
+        fileNote("การ์ดจอมีปัญหาระหว่างถอดความ กำลังลองใหม่ด้วยการตั้งค่าที่ปลอดภัยกว่า (" + (plan[pi].webgpu ? "การ์ดจอ" : "CPU") + ", " + plan[pi].model.split("whisper-")[1] + ")…");
+      }
     }
-  };
-  const lang = $("lang").value;
-  const copy = audio.slice();
-  worker.postMessage({ kind: "file", op: "file", model, audio: copy, language: lang === "auto" ? null : lang, webgpu, f16 }, [copy.buffer]);
+  }
+  setPartial("");
+  if (ref && got.length) {
+    got.forEach(x => { if (x.t != null) x.t += ref.offset; if (x.e != null) x.e += ref.offset; });
+    segs.splice(ref.start, ref.count, ...got); render(); toast("แทนที่ช่วงล่าสุดด้วยผลจาก Whisper แล้ว");
+  }
+  save(); count();
+  busy = false; $("run").disabled = false;
+  if (failed) {
+    $("fileSt").textContent = "ถอดความไม่สำเร็จ";
+    const blocked = /fetch|network|Failed to|CSP|Content Security/i.test(failed);
+    fileNote(blocked && inClaude ? "หน้านี้ใน Claude ดาวน์โหลดโมเดล Whisper ไม่ได้ — เปิดลิงก์ GitHub เพื่อใช้โหมดไฟล์"
+           : "เกิดข้อผิดพลาด: " + failed + (got.length || !ref ? " — ข้อความที่ถอดได้ก่อนหน้านี้ยังอยู่ในแผ่น" : ""), true);
+    return;
+  }
+  prog(100);
+  const secs = (Date.now() - startAt) / 1000;
+  $("fileSt").textContent = "เสร็จใน " + fmt(secs) + " (เร็วกว่าเวลาจริง " + (dur / secs).toFixed(1) + " เท่า) · " + fileName;
+  if (pi > 0) fileNote("ถอดเสร็จด้วยการตั้งค่าสำรอง: " + (plan[pi].webgpu ? "การ์ดจอ" : "CPU") + ", " + plan[pi].model.split("whisper-")[1]);
 });
 }
 </script>
