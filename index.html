@@ -95,7 +95,7 @@ audio{width:100%;margin-top:12px}
     <div class="lvlBox" id="lvlBox" hidden><span class="sub">ระดับเสียง</span><span class="lvl"><i id="lvl"></i></span></div>
     <div class="note" id="quiet" hidden>เสียงค่อนข้างเบา — ลองพูดดังขึ้นหรือขยับเข้าใกล้ไมค์</div>
     <div class="note err" id="liveErr" hidden></div>
-    <div class="fileRow"><button id="reset">ล้างการอัดเสียง</button><button id="refine" class="primary" hidden>ถอดช่วงล่าสุดซ้ำด้วย Whisper ให้แม่นขึ้น</button></div>
+    <div class="fileRow"><button id="reset">ล้างการอัดเสียง</button><button id="claudeGo" class="primary claudeGo">ให้ Claude ตรวจแก้ข้อความ</button><button id="refine" class="primary" hidden>ถอดช่วงล่าสุดซ้ำด้วย Whisper ให้แม่นขึ้น</button></div>
     <label class="chk" id="hiBox" hidden><input type="checkbox" id="hiAcc"> <span><strong>แม่นยำสูง:</strong> ให้ Whisper ถอดทีละประโยคทันทีที่หยุดพูด <span id="hiNote"></span></span></label>
     <div class="note" id="hiSt" hidden></div>
     <label class="chk" id="keepBox" hidden><input type="checkbox" id="keepAudio"> อัดเสียงเก็บไว้ด้วย เพื่อถอดซ้ำให้แม่นขึ้นหลังพูดจบ</label>
@@ -110,6 +110,8 @@ audio{width:100%;margin-top:12px}
 <style>
 .kb{grid-column:1/-1;width:100%;border-top:1px solid var(--line);padding-top:14px}
 .kbMode{grid-template-columns:1fr}
+.claudeGo{display:inline-flex;align-items:center;gap:8px}
+.claudeGo::before{content:"";width:10px;height:10px;border-radius:50%;background:#fff;opacity:.85}
 .lvlBox{display:flex;gap:10px;align-items:center;margin-top:8px}
 .lvl{flex:0 1 220px;height:8px;border-radius:4px;background:var(--paper);overflow:hidden}
 .lvl i{display:block;height:100%;width:0;background:var(--ok);transition:width .08s linear}
@@ -222,7 +224,7 @@ select{max-width:100%}
       <option value="claude-opus-5-5">Opus 5.5 — แม่นที่สุด ช้าและแพงกว่า</option>
     </select></div>
     <p class="sub">สร้างคีย์ได้ที่ <a href="https://platform.claude.com/" target="_blank" rel="noopener">platform.claude.com</a> ค่าใช้จ่ายคิดตามการใช้งานของบัญชีเจ้าของคีย์ · คีย์ถูกเก็บไว้ในเบราว์เซอร์นี้เท่านั้นและส่งตรงไปที่ Anthropic · อย่าใส่คีย์บนเครื่องสาธารณะ</p>
-    <label class="chk"><input type="checkbox" id="aiAuto"> ให้ Claude ตรวจแก้อัตโนมัติทุกครั้งที่ถอดไฟล์เสียงเสร็จ</label>
+    <label class="chk"><input type="checkbox" id="aiAuto"> ให้ Claude ตรวจแก้อัตโนมัติทุกครั้งที่ถอดไฟล์เสียงเสร็จ หรือกดหยุดพูด</label>
     <button id="aiForget">ลบคีย์ออกจากเบราว์เซอร์นี้</button>
   </details>
   <p class="note" id="aiSt" hidden></p>
@@ -952,6 +954,34 @@ $("aiUndo").addEventListener("click", () => {
   aiSnap = null; save(); render(); $("aiUndo").hidden = true; aiStatus("ย้อนกลับเป็นข้อความก่อนให้ Claude แก้แล้ว");
 });
 aiUi();
+/* one-press button in the live panel: stop recording if needed, wait for the last words, then let Claude review */
+const waitIdle = () => new Promise((ok) => {
+  const t0 = Date.now();
+  const tick = () => (!live && !busy && !(HI.q > 0) && !String(partial || "").trim()) || Date.now() - t0 > 60000 ? ok() : setTimeout(tick, 300);
+  setTimeout(tick, 500);
+});
+async function claudeGo() {
+  if (!aiEngine()) {
+    // first time on this browser: ask for the API key right where it goes
+    $("aiKeyBox").hidden = false; $("aiKeyBox").open = true;
+    $("aiBox").scrollIntoView({ behavior: "smooth", block: "center" });
+    setTimeout(() => $("aiKey").focus(), 400);
+    aiStatus("ใส่ Claude API key ครั้งแรกครั้งเดียว แล้วกดปุ่มอีกครั้ง");
+    return;
+  }
+  if (live) { $("claudeGo").disabled = true; $("claudeGo").textContent = "กำลังหยุดอัดและเก็บคำสุดท้าย…"; $("mic").click(); }
+  await waitIdle();
+  $("claudeGo").disabled = false; $("claudeGo").textContent = "ให้ Claude ตรวจแก้ข้อความ";
+  $("aiBox").scrollIntoView({ behavior: "smooth", block: "center" });
+  $("aiRun").click();
+}
+$("claudeGo").addEventListener("click", claudeGo);
+// auto review after pressing stop, when the option is on
+let micWasLive = false;
+$("mic").addEventListener("click", () => { micWasLive = live; }, true);
+$("mic").addEventListener("click", () => {
+  if (micWasLive && $("aiAuto").checked && aiEngine() && !$("claudeGo").disabled) waitIdle().then(() => { if (!live && !$("aiRun").disabled) $("aiRun").click(); });
+});
 
 /* import a TXT or SRT made earlier (for example on the GitHub page, then reviewed here) */
 $("importBtn").addEventListener("click", () => $("importIn").click());
