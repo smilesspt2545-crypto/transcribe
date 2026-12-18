@@ -124,6 +124,7 @@ audio{width:100%;margin-top:12px}
 .aiKey{margin-top:10px}.aiKey summary{cursor:pointer;font-weight:500;min-height:28px}
 .aiKey .aiRow{margin-top:8px}
 #aiKey{flex:1 1 240px;min-height:44px;border-radius:10px;border:1px solid var(--line);background:var(--bg);padding:0 12px;font-size:16px}
+.tx.await{color:var(--mut)}
 .tx.unsure{text-decoration:underline wavy #d9a400;text-underline-offset:5px}
 .fix{margin:0 0 12px;border:1px solid var(--line);border-radius:12px;padding:10px 14px}
 .fix summary{cursor:pointer;font-weight:500;min-height:28px}
@@ -215,6 +216,7 @@ select{max-width:100%}
     <button id="aiUndo" hidden>ย้อนการแก้ของ Claude</button>
     <button id="aiStop" hidden>หยุด</button>
   </div>
+  <label class="chk"><input type="checkbox" id="aiAuto"> <span><strong>ตรวจพร้อมถอด:</strong> ส่งให้ Claude ตรวจแก้ทันทีทีละ 2–3 ประโยคระหว่างถอดเสียง ไม่ต้องรอตรวจทีหลัง</span></label>
   <p class="sub" id="aiInfo">Claude อ่านข้อความที่ถอดได้ แล้วแก้คำที่ระบบฟังผิดตามบริบท ตัดคำซ้ำและข้อความมั่ว โดยไม่เติมเนื้อหาที่ไม่มีในเสียง บรรทัดที่ Claude ไม่แน่ใจจะขีดเส้นใต้สีเหลืองไว้ให้ฟังซ้ำ</p>
   <details class="aiKey" id="aiKeyBox" hidden>
     <summary>ให้ Claude ตรวจแก้บนหน้านี้โดยตรง (ใช้ Claude API key)</summary>
@@ -224,7 +226,6 @@ select{max-width:100%}
       <option value="claude-opus-5-5">Opus 5.5 — แม่นที่สุด ช้าและแพงกว่า</option>
     </select></div>
     <p class="sub">สร้างคีย์ได้ที่ <a href="https://platform.claude.com/" target="_blank" rel="noopener">platform.claude.com</a> ค่าใช้จ่ายคิดตามการใช้งานของบัญชีเจ้าของคีย์ · คีย์ถูกเก็บไว้ในเบราว์เซอร์นี้เท่านั้นและส่งตรงไปที่ Anthropic · อย่าใส่คีย์บนเครื่องสาธารณะ</p>
-    <label class="chk"><input type="checkbox" id="aiAuto"> ให้ Claude ตรวจแก้อัตโนมัติทุกครั้งที่ถอดไฟล์เสียงเสร็จ หรือกดหยุดพูด</label>
     <button id="aiForget">ลบคีย์ออกจากเบราว์เซอร์นี้</button>
   </details>
   <p class="note" id="aiSt" hidden></p>
@@ -304,7 +305,7 @@ function mkRow(s, i) {
   const row = document.createElement("div"); row.className = "seg";
   const ts = document.createElement("button"); ts.className = "ts"; ts.textContent = fmt(s.t); ts.title = "เล่นจากจุดนี้";
   ts.addEventListener("click", () => { const p = $("player"); if (!p.hidden && s.t != null) { p.currentTime = s.t; p.play().catch(() => {}); } });
-  const tx = document.createElement("div"); tx.className = "tx" + (s.u ? " unsure" : ""); tx.contentEditable = "true"; tx.textContent = s.text;
+  const tx = document.createElement("div"); tx.className = "tx" + (s.u ? " unsure" : "") + (window.rvOnF && window.rvOnF() && !s.rv ? " await" : ""); tx.contentEditable = "true"; tx.textContent = s.text;
   if (s.u) tx.title = "Claude ไม่แน่ใจบรรทัดนี้" + (typeof s.u === "string" ? ": " + s.u : "") + " — ลองฟังซ้ำ";
   tx.addEventListener("input", () => { if (segs[i]) segs[i].text = tx.textContent; schedule(); });
   row.append(ts, tx); return row;
@@ -324,6 +325,7 @@ function appendSeg() {
   const sh = $("sheet"), em = sh.querySelector(".empty"); if (em) em.remove();
   const row = mkRow(segs[segs.length - 1], segs.length - 1);
   sh.insertBefore(row, partRow); schedule();
+  if (window.rvOnF && window.rvOnF()) { row.querySelector(".tx").classList.add("await"); window.queueReviewF(); }
   row.scrollIntoView({ block: "nearest" });
 }
 let scrollT = 0;
@@ -878,7 +880,7 @@ async function apiJson(prompt, opts) {
   const a = text.indexOf("["), b = text.lastIndexOf("]");
   try { return JSON.parse(text.slice(a, b + 1)); } catch (e) { throw { code: "invalid_json", message: "reply was not JSON" }; }
 }
-try { $("aiKey").value = localStorage.getItem("stt-ai-key") || ""; $("aiModel").value = localStorage.getItem("stt-ai-model") || "claude-sonnet-5-5"; $("aiAuto").checked = localStorage.getItem("stt-ai-auto") === "1"; } catch (e) {}
+try { $("aiKey").value = localStorage.getItem("stt-ai-key") || ""; $("aiModel").value = localStorage.getItem("stt-ai-model") || "claude-sonnet-5-5"; $("aiAuto").checked = localStorage.getItem("stt-ai-auto") !== "0"; } catch (e) {}
 if (!$("aiModel").value) $("aiModel").value = "claude-sonnet-5-5";
 const aiKeep = () => { try { localStorage.setItem("stt-ai-key", apiKey()); localStorage.setItem("stt-ai-model", $("aiModel").value); localStorage.setItem("stt-ai-auto", $("aiAuto").checked ? "1" : "0"); } catch (e) {} aiUi(); };
 $("aiKey").addEventListener("input", aiKeep); $("aiModel").addEventListener("change", aiKeep); $("aiAuto").addEventListener("change", aiKeep);
@@ -929,7 +931,8 @@ $("aiRun").addEventListener("click", async () => {
         const i = Number(r && r.i); if (!want.has(i) || typeof r.text !== "string") continue;
         const t = r.text.replace(/\s+/g, " ").trim();
         if (t !== segs[i].text.trim()) { changed++; if (!t) removed++; }
-        segs[i].text = t;
+        if (!segs[i].orig) segs[i].orig = segs[i].text;
+        segs[i].text = t; segs[i].rv = true;
         if (r.u) { segs[i].u = String(r.u).slice(0, 120); unsure++; } else delete segs[i].u;
       }
       done++;
@@ -976,11 +979,69 @@ async function claudeGo() {
   $("aiRun").click();
 }
 $("claudeGo").addEventListener("click", claudeGo);
+/* ===== review while transcribing: every few new lines go to Claude right away ===== */
+let rvBusy = false, rvTimer = null, rvPauseUntil = 0, rvCtl = null, rvDone = 0;
+const rvOn = () => $("aiAuto").checked && !!aiEngine();
+function queueReview(now) {
+  if (!rvOn()) return;
+  clearTimeout(rvTimer);
+  const waiting = segs.filter(x => !x.rv && x.text.trim()).length;
+  rvTimer = setTimeout(runReview, now || waiting >= 3 ? 0 : 2500);     // send in small groups, or after a short pause
+}
+function rowOf(obj) { const i = segs.indexOf(obj); const r = i < 0 ? null : $("sheet").children[i]; return r && r.classList.contains("seg") ? r : null; }
+async function runReview() {
+  if (rvBusy || !rvOn() || Date.now() < rvPauseUntil) { if (rvOn() && !rvBusy) rvTimer = setTimeout(runReview, 3000); return; }
+  const todo = segs.filter(x => !x.rv && x.text.trim()).slice(0, 20);
+  if (!todo.length) return;
+  rvBusy = true; rvCtl = new AbortController();
+  const first = segs.indexOf(todo[0]);
+  const before = segs.slice(Math.max(0, first - 6), first).map(x => x.text).filter(Boolean);
+  const lines = todo.map((x, k) => ({ i: k, text: x.text }));
+  const ctx = [$("aiCtx").value.trim(), before.length ? "ข้อความก่อนหน้า (ตรวจแล้ว ใช้เป็นบริบทเท่านั้น ห้ามแก้และห้ามตอบ): " + before.join(" / ") : ""].filter(Boolean).join("\n");
+  aiStatus("Claude กำลังตรวจระหว่างถอด… (" + todo.length + " บรรทัด)");
+  let removed = false;
+  try {
+    const res = await aiEngine()(aiPrompt(lines, ctx), { signal: rvCtl.signal, modelTier: "fast" });
+    const seen = new Set();
+    for (const r of Array.isArray(res) ? res : []) {
+      const k = Number(r && r.i), obj = todo[k];
+      if (!obj || typeof r.text !== "string" || segs.indexOf(obj) < 0) continue;
+      seen.add(k);
+      const t = r.text.replace(/\s+/g, " ").trim();
+      if (!obj.orig) obj.orig = obj.text;
+      obj.text = t; obj.rv = true;
+      if (r.u) obj.u = String(r.u).slice(0, 120); else delete obj.u;
+      if (!t) { removed = true; continue; }
+      const row = rowOf(obj);
+      if (row) { const tx = row.querySelector(".tx"); if (document.activeElement !== tx) tx.textContent = t; tx.classList.toggle("unsure", !!obj.u); tx.classList.remove("await"); tx.title = obj.orig !== t ? "ก่อน Claude แก้: " + obj.orig : ""; }
+      rvDone++;
+    }
+    todo.forEach((obj, k) => { if (!seen.has(k)) { obj.rv = true; const row = rowOf(obj); if (row) row.querySelector(".tx").classList.remove("await"); } });
+    if (removed) { segs = segs.filter(x => x.text.trim()); render(); }
+    schedule();
+    aiStatus("Claude ตรวจระหว่างถอดแล้ว " + rvDone + " บรรทัด");
+  } catch (e) {
+    const c = e && e.code;
+    if (c === "bad_key" || c === "no_credit") { $("aiAuto").checked = false; aiKeep(); rvMarks(); }
+    else if (c !== "cancelled") rvPauseUntil = Date.now() + (c === "rate_limited" || c === "overloaded" ? 30000 : 8000);
+    if (c !== "cancelled") aiStatus(c === "bad_key" ? "API key ไม่ถูกต้อง — ปิดการตรวจระหว่างถอดไว้ก่อน" : c === "no_credit" ? "เครดิตของ API key ไม่พอ — ปิดการตรวจระหว่างถอดไว้ก่อน" : "Claude ตรวจไม่ทัน (" + (c || "error") + ") จะลองใหม่อัตโนมัติ", true);
+  }
+  rvBusy = false;
+  if (segs.some(x => !x.rv && x.text.trim())) queueReview();
+}
+// lines still waiting for Claude look lighter; they turn solid once checked
+function rvMarks() { const on = rvOn(); segs.forEach((x, i) => { const r = $("sheet").children[i]; if (r && r.classList.contains("seg")) r.querySelector(".tx").classList.toggle("await", on && !x.rv); }); }
+window.rvOnF = rvOn; window.queueReviewF = queueReview;
+segs.forEach(x => { if (x.rv === undefined) x.rv = true; });   // a saved draft is not re-sent on its own
+$("aiAuto").addEventListener("change", () => {
+  if ($("aiAuto").checked) segs.forEach(x => { x.rv = true; });       // only new lines from now on; use the big button for older ones
+  rvMarks(); save();
+});
 // auto review after pressing stop, when the option is on
 let micWasLive = false;
 $("mic").addEventListener("click", () => { micWasLive = live; }, true);
 $("mic").addEventListener("click", () => {
-  if (micWasLive && $("aiAuto").checked && aiEngine() && !$("claudeGo").disabled) waitIdle().then(() => { if (!live && !$("aiRun").disabled) $("aiRun").click(); });
+  if (micWasLive && rvOn()) waitIdle().then(() => queueReview(true));   // send the last lines straight away
 });
 
 /* import a TXT or SRT made earlier (for example on the GitHub page, then reviewed here) */
@@ -1203,7 +1264,7 @@ $("run").addEventListener("click", async () => {
   const secs = (Date.now() - startAt) / 1000;
   $("fileSt").textContent = "เสร็จใน " + fmt(secs) + " (เร็วกว่าเวลาจริง " + (dur / secs).toFixed(1) + " เท่า) · " + fileName;
   if (pi > 0) fileNote("ถอดเสร็จด้วยการตั้งค่าสำรอง: " + (plan[pi].webgpu ? "การ์ดจอ" : "CPU") + ", " + plan[pi].model.split("whisper-")[1]);
-  if ($("aiAuto").checked && aiEngine() && !smp) setTimeout(() => $("aiRun").click(), 300);   // Claude reviews the new transcript
+  if (rvOn()) queueReview(true);
 });
 }
 </script>
