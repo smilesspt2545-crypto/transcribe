@@ -115,6 +115,11 @@ audio{width:100%;margin-top:12px}
 .lvl i{display:block;height:100%;width:0;background:var(--ok);transition:width .08s linear}
 .chk{display:flex;gap:8px;align-items:center;font-size:14px;color:var(--mut);margin-top:10px;cursor:pointer}
 .chk input{width:20px;height:20px;accent-color:var(--rec)}
+.ai{margin:0 0 12px;border:1px solid var(--line);border-radius:12px;padding:12px 14px}
+.aiRow{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.aiRow input{flex:1 1 220px;min-height:44px;border:1px solid var(--line);border-radius:10px;padding:0 12px;font:inherit;font-size:16px;background:var(--bg);color:var(--ink)}
+.ai .sub{margin:8px 0 0}
+.tx.unsure{text-decoration:underline wavy #d9a400;text-underline-offset:5px}
 .fix{margin:0 0 12px;border:1px solid var(--line);border-radius:12px;padding:10px 14px}
 .fix summary{cursor:pointer;font-weight:500;min-height:28px}
 .fix textarea{width:100%;font:inherit;font-size:16px;border:1px solid var(--line);border-radius:10px;padding:10px;background:var(--paper);color:var(--ink)}
@@ -193,10 +198,21 @@ select{max-width:100%}
     <button id="dlTxt">TXT</button>
     <button id="dlSrt">SRT</button>
     <button id="dlPdf">PDF</button>
+    <button id="importBtn" title="นำเข้าไฟล์ TXT หรือ SRT ที่ถอดไว้">นำเข้า</button><input type="file" id="importIn" accept=".txt,.srt,text/plain" hidden>
     <button id="dedupe" title="ตัดคำหรือประโยคที่ Whisper พูดวนซ้ำ">ลบคำซ้ำ</button>
     <button id="clear">ล้าง</button>
   </div>
 </div>
+<section class="ai" id="aiBox">
+  <div class="aiRow">
+    <button id="aiRun" class="primary">ให้ Claude ตรวจแก้ข้อความ</button>
+    <input id="aiCtx" type="text" placeholder="เรื่องที่พูด (ไม่บังคับ) เช่น ประชุมงบประมาณ, บรรยายวิชาเคมี">
+    <button id="aiUndo" hidden>ย้อนการแก้ของ Claude</button>
+    <button id="aiStop" hidden>หยุด</button>
+  </div>
+  <p class="sub" id="aiInfo">Claude อ่านข้อความที่ถอดได้ แล้วแก้คำที่ระบบฟังผิดตามบริบท ตัดคำซ้ำและข้อความมั่ว โดยไม่เติมเนื้อหาที่ไม่มีในเสียง บรรทัดที่ Claude ไม่แน่ใจจะขีดเส้นใต้สีเหลืองไว้ให้ฟังซ้ำ</p>
+  <p class="note" id="aiSt" hidden></p>
+</section>
 <details class="fix" id="fixBox">
   <summary>แก้คำผิดอัตโนมัติ <span class="sub" id="fixCount"></span></summary>
   <p class="sub">ใส่บรรทัดละคู่ในรูปแบบ <code>คำที่ระบบได้ยินผิด = คำที่ถูก</code> เช่น ชื่อคน ชื่อบริษัท หรือศัพท์เฉพาะ ระบบจะแก้ให้ทุกครั้งที่มีข้อความใหม่</p>
@@ -272,7 +288,8 @@ function mkRow(s, i) {
   const row = document.createElement("div"); row.className = "seg";
   const ts = document.createElement("button"); ts.className = "ts"; ts.textContent = fmt(s.t); ts.title = "เล่นจากจุดนี้";
   ts.addEventListener("click", () => { const p = $("player"); if (!p.hidden && s.t != null) { p.currentTime = s.t; p.play().catch(() => {}); } });
-  const tx = document.createElement("div"); tx.className = "tx"; tx.contentEditable = "true"; tx.textContent = s.text;
+  const tx = document.createElement("div"); tx.className = "tx" + (s.u ? " unsure" : ""); tx.contentEditable = "true"; tx.textContent = s.text;
+  if (s.u) tx.title = "Claude ไม่แน่ใจบรรทัดนี้" + (typeof s.u === "string" ? ": " + s.u : "") + " — ลองฟังซ้ำ";
   tx.addEventListener("input", () => { if (segs[i]) segs[i].text = tx.textContent; schedule(); });
   row.append(ts, tx); return row;
 }
@@ -814,11 +831,107 @@ function wireDict(d) {
   });
 }
 $("engine").textContent = SR ? "ระบบถอดเสียงของเบราว์เซอร์" : "ไม่พบระบบถอดเสียงสด";
+/* ===== Claude review: Claude cannot hear the audio, so it corrects the text by context ===== */
+let smp = null, aiCtl = null, aiSnap = null;
+function aiUi() {
+  $("aiRun").textContent = smp ? "ให้ Claude ตรวจแก้ข้อความ" : "คัดลอกไปให้ Claude ตรวจ";
+  if (!smp) $("aiInfo").textContent = "หน้านี้เรียก Claude โดยตรงไม่ได้ กดปุ่มเพื่อคัดลอกข้อความพร้อมคำสั่ง แล้ววางในแชต Claude (claude.ai) — Claude จะส่งข้อความที่แก้แล้วกลับมา หรือเปิดหน้านี้ใน Claude เพื่อตรวจแก้ในแผ่นได้ทันที";
+}
+const aiStatus = (t, err) => { $("aiSt").hidden = !t; $("aiSt").textContent = t || ""; $("aiSt").classList.toggle("err", !!err); };
+function aiPrompt(lines, ctx) {
+  const gloss = fixes.length ? "\nคำเฉพาะที่ผู้ใช้ยืนยันแล้ว (ใช้ตามนี้): " + fixes.map(f => f[1]).filter(Boolean).join(", ") : "";
+  return "คุณเป็นบรรณาธิการตรวจบทถอดเสียงภาษาไทย ข้อความด้านล่างได้จากระบบรู้จำเสียงอัตโนมัติ (Whisper/Google) จึงมีคำที่ฟังผิด คำพ้องเสียงผิด คำซ้ำวน และประโยคที่ระบบแต่งขึ้นเองตอนเงียบ เช่น \"ขอบคุณที่รับชม\"\n"
+    + "งานของคุณ: แก้แต่ละบรรทัดให้เป็นคำที่ผู้พูดน่าจะพูดจริงตามบริบททั้งเรื่อง แก้การสะกด วรรณยุกต์ และเว้นวรรคให้อ่านง่าย\n"
+    + "กฎ: ห้ามเติมเนื้อหา ความคิดเห็น หรือข้อมูลที่ไม่มีในเสียง ห้ามสรุป ห้ามรวมหรือย้ายบรรทัด ถ้าเดาไม่ได้ให้คงคำเดิมไว้และใส่ \"u\" สั้นๆ บอกว่าไม่แน่ใจตรงไหน บรรทัดที่เป็นขยะหรือคำวนซ้ำล้วนให้ text เป็นสตริงว่าง\n"
+    + (ctx ? "เรื่องที่พูด: " + ctx + "\n" : "") + gloss
+    + "\n\nตอบเป็น JSON array เท่านั้น หนึ่ง object ต่อหนึ่งบรรทัดที่ได้รับ ตัวอย่าง: [{\"i\":0,\"text\":\"ข้อความที่แก้แล้ว\"},{\"i\":1,\"text\":\"\",\"u\":\"เสียงไม่ชัด\"}]\n\nบทถอดเสียง (เลขบรรทัด|ข้อความ):\n"
+    + lines.map(x => x.i + "|" + x.text.replace(/\n/g, " ")).join("\n");
+}
+function aiBatches(idx) {
+  const out = []; let cur = [], n = 0;
+  for (const i of idx) {
+    const t = segs[i].text; if (cur.length && (n + t.length > 6000 || cur.length >= 120)) { out.push(cur); cur = []; n = 0; }
+    cur.push({ i, text: t }); n += t.length;
+  }
+  if (cur.length) out.push(cur);
+  return out;
+}
+$("aiRun").addEventListener("click", async () => {
+  const idx = segs.map((x, i) => i).filter(i => segs[i].text.trim());
+  if (!idx.length) { toast("ยังไม่มีข้อความให้ตรวจ"); return; }
+  const ctx = $("aiCtx").value.trim();
+  if (!smp) {
+    const lines = idx.map(i => ({ i, text: segs[i].text }));
+    const prompt = aiPrompt(lines, ctx).replace(/ตอบเป็น JSON array เท่านั้น[^\n]*\n/, "ตอบเป็นบทถอดเสียงที่แก้แล้ว บรรทัดละหนึ่งบรรทัดตามลำดับเดิม ใส่ [ไม่แน่ใจ] ท้ายบรรทัดที่เดาไม่ได้\n");
+    navigator.clipboard.writeText(prompt).then(() => toast("คัดลอกแล้ว — วางในแชต Claude ได้เลย"), () => toast("คัดลอกไม่ได้"));
+    return;
+  }
+  const batches = aiBatches(idx);
+  aiSnap = JSON.stringify(segs); aiCtl = new AbortController();
+  $("aiRun").disabled = true; $("aiStop").hidden = false; $("aiUndo").hidden = true;
+  let changed = 0, removed = 0, unsure = 0, done = 0;
+  try {
+    for (let b = 0; b < batches.length; b++) {
+      aiStatus("Claude กำลังตรวจ" + (batches.length > 1 ? " ส่วนที่ " + (b + 1) + "/" + batches.length : "") + "… (อาจใช้เวลาสักครู่)");
+      const res = await smp.json(aiPrompt(batches[b], ctx), { signal: aiCtl.signal, modelTier: "default" });
+      if (!Array.isArray(res)) continue;
+      const want = new Set(batches[b].map(x => x.i));
+      for (const r of res) {
+        const i = Number(r && r.i); if (!want.has(i) || typeof r.text !== "string") continue;
+        const t = r.text.replace(/\s+/g, " ").trim();
+        if (t !== segs[i].text.trim()) { changed++; if (!t) removed++; }
+        segs[i].text = t;
+        if (r.u) { segs[i].u = String(r.u).slice(0, 120); unsure++; } else delete segs[i].u;
+      }
+      done++;
+    }
+  } catch (e) {
+    const c = e && e.code;
+    if (c === "not_granted" || c === "sampling_disabled" || c === "capability_disabled" || c === "not_declared") { smp = null; aiUi(); }
+    if (c !== "cancelled") aiStatus(c === "rate_limited" ? "ใช้ Claude ถี่เกินไปหรือถึงขีดจำกัดการใช้งาน ลองใหม่ภายหลัง" : c === "not_granted" ? "ไม่ได้อนุญาตให้หน้านี้ใช้ Claude" : c === "prompt_too_large" ? "ข้อความยาวเกินไปสำหรับรอบเดียว" : "Claude ตรวจไม่สำเร็จ (" + (c || "error") + ") ลองใหม่อีกครั้ง", true);
+  }
+  segs = segs.filter(x => x.text.trim());
+  save(); render();
+  $("aiRun").disabled = false; $("aiStop").hidden = true;
+  if (done) {
+    $("aiUndo").hidden = false;
+    aiStatus("Claude แก้ " + changed + " บรรทัด" + (removed ? " (ลบ " + removed + ")" : "") + (unsure ? " · ไม่แน่ใจ " + unsure + " บรรทัด (ขีดเส้นใต้สีเหลือง)" : "") + (done < batches.length ? " · ตรวจได้ " + done + "/" + batches.length + " ส่วน" : ""));
+  }
+});
+$("aiStop").addEventListener("click", () => aiCtl && aiCtl.abort());
+$("aiUndo").addEventListener("click", () => {
+  if (!aiSnap) return;
+  try { segs = JSON.parse(aiSnap); } catch (e) { return; }
+  aiSnap = null; save(); render(); $("aiUndo").hidden = true; aiStatus("ย้อนกลับเป็นข้อความก่อนให้ Claude แก้แล้ว");
+});
+aiUi();
+
+/* import a TXT or SRT made earlier (for example on the GitHub page, then reviewed here) */
+$("importBtn").addEventListener("click", () => $("importIn").click());
+$("importIn").addEventListener("change", async (e) => {
+  const f = e.target.files[0]; if (!f) return;
+  const txt = (await f.text()).replace(/\r/g, "").replace(/^\uFEFF/, "");
+  const toS = (h, m, sec, ms) => (+h) * 3600 + (+m) * 60 + (+sec) + (+ms) / 1000;
+  let add = [];
+  if (/\d\d:\d\d:\d\d[,.]\d{3}\s*-->/.test(txt)) {
+    for (const blk of txt.split(/\n{2,}/)) {
+      const m = blk.match(/(\d+):(\d\d):(\d\d)[,.](\d{3})\s*-->\s*(\d+):(\d\d):(\d\d)[,.](\d{3})/);
+      if (!m) continue;
+      const body = blk.slice(blk.indexOf(m[0]) + m[0].length).trim().replace(/\n/g, " ");
+      if (body) add.push({ t: toS(m[1], m[2], m[3], m[4]), e: toS(m[5], m[6], m[7], m[8]), text: body });
+    }
+  } else add = txt.split("\n").map(l => l.trim()).filter(Boolean).map(text => ({ t: null, e: null, text }));
+  e.target.value = "";
+  if (!add.length) { toast("ไม่พบข้อความในไฟล์นี้"); return; }
+  segs = segs.concat(add); save(); render(); toast("นำเข้า " + add.length + " บรรทัด");
+});
+
 function hookClaude() {
   if (typeof claude === "undefined" || !claude.use) return false;
   inClaude = true;
   claude.use("dictation").then(d => { if (d) wireDict(d); else { $("engine").textContent = "ใช้การพูดผ่านคีย์บอร์ดแทน"; showKb(); } }).catch(() => {});
   claude.use("downloads").then(d => { dl = d; }).catch(() => {});
+  claude.use("sample").then(sm => { smp = sm; aiUi(); }).catch(() => {});
   return true;
 }
 if (!hookClaude()) setTimeout(() => { if (!hookClaude() && !SR) showKb(); }, 600);
