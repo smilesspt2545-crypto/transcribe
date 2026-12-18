@@ -119,6 +119,9 @@ audio{width:100%;margin-top:12px}
 .aiRow{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
 .aiRow input{flex:1 1 220px;min-height:44px;border:1px solid var(--line);border-radius:10px;padding:0 12px;font:inherit;font-size:16px;background:var(--bg);color:var(--ink)}
 .ai .sub{margin:8px 0 0}
+.aiKey{margin-top:10px}.aiKey summary{cursor:pointer;font-weight:500;min-height:28px}
+.aiKey .aiRow{margin-top:8px}
+#aiKey{flex:1 1 240px;min-height:44px;border-radius:10px;border:1px solid var(--line);background:var(--bg);padding:0 12px;font-size:16px}
 .tx.unsure{text-decoration:underline wavy #d9a400;text-underline-offset:5px}
 .fix{margin:0 0 12px;border:1px solid var(--line);border-radius:12px;padding:10px 14px}
 .fix summary{cursor:pointer;font-weight:500;min-height:28px}
@@ -211,6 +214,17 @@ select{max-width:100%}
     <button id="aiStop" hidden>หยุด</button>
   </div>
   <p class="sub" id="aiInfo">Claude อ่านข้อความที่ถอดได้ แล้วแก้คำที่ระบบฟังผิดตามบริบท ตัดคำซ้ำและข้อความมั่ว โดยไม่เติมเนื้อหาที่ไม่มีในเสียง บรรทัดที่ Claude ไม่แน่ใจจะขีดเส้นใต้สีเหลืองไว้ให้ฟังซ้ำ</p>
+  <details class="aiKey" id="aiKeyBox" hidden>
+    <summary>ให้ Claude ตรวจแก้บนหน้านี้โดยตรง (ใช้ Claude API key)</summary>
+    <div class="aiRow"><input id="aiKey" type="password" autocomplete="off" placeholder="sk-ant-..." aria-label="Claude API key"><select id="aiModel" aria-label="รุ่นของ Claude">
+      <option value="claude-sonnet-5-5">Sonnet 5.5 — แม่นยำ (แนะนำ)</option>
+      <option value="claude-haiku-5-5">Haiku 5.5 — เร็ว ราคาถูก</option>
+      <option value="claude-opus-5-5">Opus 5.5 — แม่นที่สุด ช้าและแพงกว่า</option>
+    </select></div>
+    <p class="sub">สร้างคีย์ได้ที่ <a href="https://platform.claude.com/" target="_blank" rel="noopener">platform.claude.com</a> ค่าใช้จ่ายคิดตามการใช้งานของบัญชีเจ้าของคีย์ · คีย์ถูกเก็บไว้ในเบราว์เซอร์นี้เท่านั้นและส่งตรงไปที่ Anthropic · อย่าใส่คีย์บนเครื่องสาธารณะ</p>
+    <label class="chk"><input type="checkbox" id="aiAuto"> ให้ Claude ตรวจแก้อัตโนมัติทุกครั้งที่ถอดไฟล์เสียงเสร็จ</label>
+    <button id="aiForget">ลบคีย์ออกจากเบราว์เซอร์นี้</button>
+  </details>
   <p class="note" id="aiSt" hidden></p>
 </section>
 <details class="fix" id="fixBox">
@@ -833,10 +847,42 @@ function wireDict(d) {
 $("engine").textContent = SR ? "ระบบถอดเสียงของเบราว์เซอร์" : "ไม่พบระบบถอดเสียงสด";
 /* ===== Claude review: Claude cannot hear the audio, so it corrects the text by context ===== */
 let smp = null, aiCtl = null, aiSnap = null;
+const apiKey = () => $("aiKey").value.trim();
+// who answers: the viewer's Claude account (inside Claude), else the viewer's API key (GitHub Pages), else copy to chat
+const aiEngine = () => smp ? ((p, o) => smp.json(p, o)) : (apiKey() ? apiJson : null);
 function aiUi() {
-  $("aiRun").textContent = smp ? "ให้ Claude ตรวจแก้ข้อความ" : "คัดลอกไปให้ Claude ตรวจ";
-  if (!smp) $("aiInfo").textContent = "หน้านี้เรียก Claude โดยตรงไม่ได้ กดปุ่มเพื่อคัดลอกข้อความพร้อมคำสั่ง แล้ววางในแชต Claude (claude.ai) — Claude จะส่งข้อความที่แก้แล้วกลับมา หรือเปิดหน้านี้ใน Claude เพื่อตรวจแก้ในแผ่นได้ทันที";
+  const direct = !!aiEngine();
+  $("aiKeyBox").hidden = !!smp;
+  $("aiRun").textContent = direct ? "ให้ Claude ตรวจแก้ข้อความ" : "คัดลอกไปให้ Claude ตรวจ";
+  $("aiInfo").textContent = direct
+    ? "Claude อ่านข้อความที่ถอดได้ แล้วแก้คำที่ระบบฟังผิดตามบริบท ตัดคำซ้ำและข้อความมั่ว โดยไม่เติมเนื้อหาที่ไม่มีในเสียง บรรทัดที่ Claude ไม่แน่ใจจะขีดเส้นใต้สีเหลืองไว้ให้ฟังซ้ำ"
+    : "ใส่ Claude API key ด้านล่าง เพื่อให้ Claude ตรวจแก้ในแผ่นนี้ได้ทันที — หรือกดปุ่มเพื่อคัดลอกข้อความพร้อมคำสั่งไปวางในแชต Claude (claude.ai)";
 }
+async function apiJson(prompt, opts) {
+  let r;
+  try {
+    r = await fetch("https://api.anthropic.com/v1/messages", {
+      method: "POST", signal: opts && opts.signal,
+      headers: { "x-api-key": apiKey(), "anthropic-version": "2023-06-01", "content-type": "application/json", "anthropic-dangerous-direct-browser-access": "true" },
+      body: JSON.stringify({ model: $("aiModel").value || "claude-sonnet-5-5", max_tokens: 16000, messages: [{ role: "user", content: prompt }] })
+    });
+  } catch (e) { throw { code: e && e.name === "AbortError" ? "cancelled" : "network", message: String(e && e.message || e) }; }
+  const j = await r.json().catch(() => null);
+  if (!r.ok) {
+    const st = r.status, msg = (j && j.error && j.error.message) || "HTTP " + st;
+    throw { code: st === 401 || st === 403 ? "bad_key" : st === 429 ? "rate_limited" : st === 529 || st === 503 ? "overloaded" : st === 400 && /credit|balance|billing/i.test(msg) ? "no_credit" : "api_error", message: msg };
+  }
+  const text = (j && j.content || []).filter(c => c.type === "text").map(c => c.text).join("");
+  const a = text.indexOf("["), b = text.lastIndexOf("]");
+  try { return JSON.parse(text.slice(a, b + 1)); } catch (e) { throw { code: "invalid_json", message: "reply was not JSON" }; }
+}
+try { $("aiKey").value = localStorage.getItem("stt-ai-key") || ""; $("aiModel").value = localStorage.getItem("stt-ai-model") || "claude-sonnet-5-5"; $("aiAuto").checked = localStorage.getItem("stt-ai-auto") === "1"; } catch (e) {}
+if (!$("aiModel").value) $("aiModel").value = "claude-sonnet-5-5";
+const aiKeep = () => { try { localStorage.setItem("stt-ai-key", apiKey()); localStorage.setItem("stt-ai-model", $("aiModel").value); localStorage.setItem("stt-ai-auto", $("aiAuto").checked ? "1" : "0"); } catch (e) {} aiUi(); };
+$("aiKey").addEventListener("input", aiKeep); $("aiModel").addEventListener("change", aiKeep); $("aiAuto").addEventListener("change", aiKeep);
+$("aiForget").addEventListener("click", () => { $("aiKey").value = ""; aiKeep(); toast("ลบคีย์แล้ว"); });
+if (!apiKey()) $("aiKeyBox").open = true;
+aiUi();
 const aiStatus = (t, err) => { $("aiSt").hidden = !t; $("aiSt").textContent = t || ""; $("aiSt").classList.toggle("err", !!err); };
 function aiPrompt(lines, ctx) {
   const gloss = fixes.length ? "\nคำเฉพาะที่ผู้ใช้ยืนยันแล้ว (ใช้ตามนี้): " + fixes.map(f => f[1]).filter(Boolean).join(", ") : "";
@@ -860,7 +906,8 @@ $("aiRun").addEventListener("click", async () => {
   const idx = segs.map((x, i) => i).filter(i => segs[i].text.trim());
   if (!idx.length) { toast("ยังไม่มีข้อความให้ตรวจ"); return; }
   const ctx = $("aiCtx").value.trim();
-  if (!smp) {
+  const ask = aiEngine();
+  if (!ask) {
     const lines = idx.map(i => ({ i, text: segs[i].text }));
     const prompt = aiPrompt(lines, ctx).replace(/ตอบเป็น JSON array เท่านั้น[^\n]*\n/, "ตอบเป็นบทถอดเสียงที่แก้แล้ว บรรทัดละหนึ่งบรรทัดตามลำดับเดิม ใส่ [ไม่แน่ใจ] ท้ายบรรทัดที่เดาไม่ได้\n");
     navigator.clipboard.writeText(prompt).then(() => toast("คัดลอกแล้ว — วางในแชต Claude ได้เลย"), () => toast("คัดลอกไม่ได้"));
@@ -873,7 +920,7 @@ $("aiRun").addEventListener("click", async () => {
   try {
     for (let b = 0; b < batches.length; b++) {
       aiStatus("Claude กำลังตรวจ" + (batches.length > 1 ? " ส่วนที่ " + (b + 1) + "/" + batches.length : "") + "… (อาจใช้เวลาสักครู่)");
-      const res = await smp.json(aiPrompt(batches[b], ctx), { signal: aiCtl.signal, modelTier: "default" });
+      const res = await ask(aiPrompt(batches[b], ctx), { signal: aiCtl.signal, modelTier: "default" });
       if (!Array.isArray(res)) continue;
       const want = new Set(batches[b].map(x => x.i));
       for (const r of res) {
@@ -888,7 +935,7 @@ $("aiRun").addEventListener("click", async () => {
   } catch (e) {
     const c = e && e.code;
     if (c === "not_granted" || c === "sampling_disabled" || c === "capability_disabled" || c === "not_declared") { smp = null; aiUi(); }
-    if (c !== "cancelled") aiStatus(c === "rate_limited" ? "ใช้ Claude ถี่เกินไปหรือถึงขีดจำกัดการใช้งาน ลองใหม่ภายหลัง" : c === "not_granted" ? "ไม่ได้อนุญาตให้หน้านี้ใช้ Claude" : c === "prompt_too_large" ? "ข้อความยาวเกินไปสำหรับรอบเดียว" : "Claude ตรวจไม่สำเร็จ (" + (c || "error") + ") ลองใหม่อีกครั้ง", true);
+    if (c !== "cancelled") aiStatus(c === "bad_key" ? "API key ไม่ถูกต้องหรือหมดอายุ ตรวจคีย์อีกครั้ง" : c === "no_credit" ? "บัญชีของ API key นี้เครดิตไม่พอ เติมเครดิตที่ platform.claude.com" : c === "overloaded" ? "Claude มีผู้ใช้มากในขณะนี้ ลองใหม่ในไม่กี่นาที" : c === "network" ? "เชื่อมต่อ Claude ไม่ได้ ตรวจอินเทอร์เน็ต" : c === "invalid_json" ? "Claude ตอบกลับในรูปแบบที่อ่านไม่ได้ ลองใหม่อีกครั้ง" : c === "rate_limited" ? "ใช้ Claude ถี่เกินไปหรือถึงขีดจำกัดการใช้งาน ลองใหม่ภายหลัง" : c === "not_granted" ? "ไม่ได้อนุญาตให้หน้านี้ใช้ Claude" : c === "prompt_too_large" ? "ข้อความยาวเกินไปสำหรับรอบเดียว" : "Claude ตรวจไม่สำเร็จ (" + (c || "error") + ") ลองใหม่อีกครั้ง", true);
   }
   segs = segs.filter(x => x.text.trim());
   save(); render();
@@ -1126,6 +1173,7 @@ $("run").addEventListener("click", async () => {
   const secs = (Date.now() - startAt) / 1000;
   $("fileSt").textContent = "เสร็จใน " + fmt(secs) + " (เร็วกว่าเวลาจริง " + (dur / secs).toFixed(1) + " เท่า) · " + fileName;
   if (pi > 0) fileNote("ถอดเสร็จด้วยการตั้งค่าสำรอง: " + (plan[pi].webgpu ? "การ์ดจอ" : "CPU") + ", " + plan[pi].model.split("whisper-")[1]);
+  if ($("aiAuto").checked && aiEngine() && !smp) setTimeout(() => $("aiRun").click(), 300);   // Claude reviews the new transcript
 });
 }
 </script>
